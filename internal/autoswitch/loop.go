@@ -16,7 +16,9 @@ import (
 // nextDelay chooses the inter-tick delay in seconds for the last outcome
 // (05§15): a known-reset sleep clamps to [interval, MAX_SLEEP_S]; a
 // truly-blocked / idle-hold cadence is max(interval, 300); everything else is
-// the ±10% jittered interval.
+// the ±10% jittered interval. The rate-limit hold (DESIGN A26) crawls at the
+// idle-hold cadence: the endpoint is refusing us, so polling faster only adds
+// requests to the budget that is already spent.
 func (e *Engine) nextDelay(outcome TickOutcome) float64 {
 	interval := e.currentSettings().IntervalSeconds
 	switch {
@@ -29,7 +31,7 @@ func (e *Engine) nextDelay(outcome TickOutcome) float64 {
 			return math.Max(interval, NoResetFallbackS)
 		}
 		// Blocked on something resolvable — keep the normal jittered cadence.
-	case outcome == NoAction && e.idleHoldSlow:
+	case outcome == NoAction && (e.idleHoldSlow || e.rateLimitSlow):
 		return math.Max(interval, NoResetFallbackS)
 	}
 	return interval * (0.9 + 0.2*e.rng())

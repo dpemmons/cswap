@@ -391,9 +391,10 @@ func oneRowFallbackAt(t *testing.T, email string, lastGood map[string]any, model
 	models := settings.ParseModelNames(model)
 	var head richText
 	head.addFg("Next best", colMuted)
-	head.addFg(" · "+countingNote(models), colMuted)
+	cells := candidateWindows(lastGood, models)
+	head.addFg(" · "+countingNote(models, namesFiveHour(map[string]candidateEntry{"2": {windows: cells}})), colMuted)
 	out := truncRich(head, width)
-	out.addText(candidateRow("2", email, candidateWindows(lastGood, models), width, now))
+	out.addText(candidateRow("2", email, cells, width, now))
 	return out
 }
 
@@ -778,6 +779,41 @@ func TestCandidatesHeaderNamesCountedAxis(t *testing.T) {
 	out := a.candidatesText(&reporting.AccountsSnapshot{ActiveNumber: "1"}, 80, testNow).plain()
 	if out != "Next best · counting 5h, 7d\n  no other switchable accounts" {
 		t.Errorf("empty-state panel = %q", out)
+	}
+}
+
+// TestCandidatesHeaderDropsFiveHourWithoutOne fixes that the counting note
+// names 5h only when some candidate reports a 5h window: a roster of verified
+// Ultra accounts (no 5h window) reads "counting 7d", while one Max account in
+// the roster brings 5h back.
+func TestCandidatesHeaderDropsFiveHourWithoutOne(t *testing.T) {
+	sevenOnly := map[string]any{"seven_day": map[string]any{"pct": 69.0},
+		"scoped": []any{map[string]any{"name": "Fable", "pct": 49.0}}}
+	for _, tc := range []struct {
+		model *string
+		want  string
+	}{
+		{nil, "Next best · counting 7d"},
+		{modelPtr("Fable"), "Next best · counting 7d, Fable"},
+		{modelPtr("all"), "Next best · counting 7d, all models"},
+	} {
+		head := strings.SplitN(oneRowPanel(t, sevenOnly, tc.model, 80).plain(), "\n", 2)[0]
+		if head != tc.want {
+			t.Errorf("header = %q, want %q", head, tc.want)
+		}
+	}
+
+	a := newAutoScreen()
+	a.settings = settings.Default()
+	mixed := a.candidatesText(&reporting.AccountsSnapshot{
+		ActiveNumber: "1",
+		Accounts: []reporting.AccountSnapshot{
+			candAcct("2", "ultra@x", sevenOnly),
+			candAcct("3", "max@x", windows(12, 88)),
+		},
+	}, 80, testNow).plain()
+	if head := strings.SplitN(mixed, "\n", 2)[0]; head != "Next best · counting 5h, 7d" {
+		t.Errorf("mixed-roster header = %q, want 5h named", head)
 	}
 }
 

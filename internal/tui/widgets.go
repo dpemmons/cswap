@@ -106,7 +106,10 @@ type usageRow struct {
 
 // usageRows mirrors the CLI's _format_usage_lines (09§5.3): spend, 5h, 7d, then
 // each scoped window, in that order. A window key absent from lastGood produces
-// no row. nil/empty lastGood → nil.
+// no row, and so does a 5h/7d window whose pct is not numeric: the persisted
+// form keeps a null utilization as-is (A1), and the decision projection already
+// treats that window as absent, so drawing it at 0% would claim a window the
+// account does not have. nil/empty lastGood → nil.
 func usageRows(lastGood map[string]any, now float64) []usageRow {
 	if lastGood == nil {
 		return nil
@@ -128,10 +131,16 @@ func usageRows(lastGood map[string]any, now float64) []usageRow {
 		rows = append(rows, usageRow{"$$", asFloatOr(spend["pct"], 0), suffix, suffixFull})
 	}
 	for _, kl := range []struct{ key, label string }{{"five_hour", "5h"}, {"seven_day", "7d"}} {
-		if window, ok := lastGood[kl.key].(map[string]any); ok && window != nil {
-			reset, resetFull := resetParts(window, now)
-			rows = append(rows, usageRow{kl.label, asFloatOr(window["pct"], 0), reset, resetFull})
+		window, ok := lastGood[kl.key].(map[string]any)
+		if !ok || window == nil {
+			continue
 		}
+		pct := numericPct(window["pct"])
+		if pct == nil {
+			continue
+		}
+		reset, resetFull := resetParts(window, now)
+		rows = append(rows, usageRow{kl.label, *pct, reset, resetFull})
 	}
 	for _, window := range scopedList(lastGood) {
 		pct := asFloatOr(window["pct"], 0)

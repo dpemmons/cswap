@@ -70,6 +70,19 @@ func TestUsageRowsAbsentWindowProducesNoRow(t *testing.T) {
 	}
 }
 
+func TestUsageRowsNullPctWindowProducesNoRow(t *testing.T) {
+	// A window kept with a null utilization (A1 persists it as-is) is absent to
+	// every decision; the card must not draw it as a 0% bar.
+	lg := map[string]any{
+		"five_hour": map[string]any{"pct": nil},
+		"seven_day": map[string]any{"pct": 69.0},
+	}
+	rows := usageRows(lg, 0)
+	if len(rows) != 1 || rows[0].Label != "7d" {
+		t.Fatalf("rows = %+v, want a single 7d row", rows)
+	}
+}
+
 func TestUsageRowsOrderAndScopedMark(t *testing.T) {
 	lg := map[string]any{
 		"spend":     map[string]any{"used": 12.5, "limit": 50.0, "pct": 25.0},

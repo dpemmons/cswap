@@ -33,4 +33,8 @@ const (
 	// IdleHoldMaxS: max elapsed time to hold an owned+expired active token
 	// before resuming unhealthy counting.
 	IdleHoldMaxS = 30 * 60.0
+	// RateLimitHoldMaxS: max age of the last good reading the rate-limit hold
+	// keeps trusting while the usage endpoint answers 429 (Go-side extension,
+	// DESIGN A26).
+	RateLimitHoldMaxS = 3 * 3600.0
 )

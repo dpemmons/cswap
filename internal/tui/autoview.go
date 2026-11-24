@@ -435,7 +435,7 @@ func (a *autoScreen) candidatesText(snap *reporting.AccountsSnapshot, width int,
 
 	var head richText
 	head.addFg("Next best", colMuted)
-	head.addFg(" · "+countingNote(models), colMuted)
+	head.addFg(" · "+countingNote(models, namesFiveHour(entries)), colMuted)
 	out := truncRich(head, width)
 	if len(ranked) == 0 {
 		var empty richText
@@ -565,20 +565,42 @@ func (e candidateEntry) rowPriced(width int, clk renderClock) (richText, layoutS
 
 // countingNote names the decision axis the panel ranks on, once, in the header,
 // so the muted cells on a row read as deliberate rather than mysterious: the
-// counted windows are always 5h and 7d, plus each scoped per-model weekly window
-// autoswitch.model names (the "all" sentinel counts every one of them, and
-// subsumes any name listed with it). Model names appear exactly as
-// settings.ParseModelNames yields them (Go-side extension, DESIGN A18).
-func countingNote(models []string) string {
-	parts := []string{"5h", "7d"}
+// counted windows are 5h (when fiveHour is set) and 7d, plus each scoped
+// per-model weekly window autoswitch.model names (the "all" sentinel counts
+// every one of them, and subsumes any name listed with it). Model names appear
+// exactly as settings.ParseModelNames yields them (Go-side extension, DESIGN
+// A18).
+func countingNote(models []string, fiveHour bool) string {
+	parts := []string{"7d"}
+	if fiveHour {
+		parts = []string{"5h", "7d"}
+	}
+	base := len(parts)
 	for _, name := range models {
 		if strings.EqualFold(name, allModelsSentinel) {
-			parts = append(parts[:2], "all models")
+			parts = append(parts[:base], "all models")
 			break
 		}
 		parts = append(parts, name)
 	}
 	return "counting " + strings.Join(parts, ", ")
+}
+
+// namesFiveHour reports whether the counting note should name 5h: when some
+// candidate row reports a 5h window, or when no row reports any window at all
+// (nothing contradicts the default axis). A roster of verified Ultra accounts,
+// which have no 5h window, reads "counting 7d".
+func namesFiveHour(entries map[string]candidateEntry) bool {
+	sawWindow := false
+	for _, e := range entries {
+		for _, w := range e.windows {
+			if w.Label == "5h" {
+				return true
+			}
+			sawWindow = true
+		}
+	}
+	return !sawWindow
 }
 
 // Candidate-row layout (09§4.7). The cell separator borrows the mini account

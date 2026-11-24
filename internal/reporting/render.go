@@ -112,7 +112,13 @@ func formatUsageLines(u map[string]any) []string {
 		if !ok || len(w) == 0 {
 			continue
 		}
-		pct, _ := asFloat(w["pct"])
+		// A null utilization persists as-is (A1) and the decision projection
+		// drops the window; print no row rather than a 0% for a window the
+		// account does not have.
+		pct, ok := asFloat(w["pct"])
+		if !ok {
+			continue
+		}
 		if cd, clk, cellOK := oauth.FreshResetStrings(w); cellOK {
 			rows = append(rows, row{lw.label, fmt.Sprintf("%3.0f%%   resets %-12s  in %s", pct, clk, cd)})
 		} else {

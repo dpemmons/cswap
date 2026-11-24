@@ -117,6 +117,20 @@ func TestFormatUsageLines_ResetFallbackOnUnparseableResetsAt(t *testing.T) {
 	}
 }
 
+func TestFormatUsageLines_NullPctWindowHasNoRow(t *testing.T) {
+	// A window kept with a null utilization (A1 persists it as-is) is one the
+	// decision projection treats as absent; the list must not print it as 0%.
+	u := map[string]any{
+		"five_hour": map[string]any{"pct": nil},
+		"seven_day": map[string]any{"pct": 69.0, "clock": "Nov 5 09:00", "countdown": "4d 17h"},
+	}
+	got := formatUsageLines(u)
+	want := []string{"7d:  69%   resets Nov 5 09:00   in 4d 17h"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("formatUsageLines =\n  %q\nwant\n  %q", got, want)
+	}
+}
+
 func TestFormatUsageLines_NoScopedKeyRendersOnlyStandard(t *testing.T) {
 	u := map[string]any{"five_hour": map[string]any{"pct": 7.0}, "seven_day": map[string]any{"pct": 72.0}}
 	for _, line := range formatUsageLines(u) {

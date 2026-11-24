@@ -3137,3 +3137,96 @@ on every render, so the candidates panel ranks on a mount-time axis
 (`.Threshold`'s freeze is deliberate — 09§4.5). `Model.thresholdPct` is read once at
 construction and thereafter only rewritten by an Auto-screen visit. Both are
 tracked separately from this amendment.
+
+## A25. Accounts without a 5-hour window (Go-side deviation from Python)
+
+On 2026-10-30 Anthropic renamed Max 20x to Ultra and removed the rolling
+5-hour window for verified Ultra accounts. Max and Pro keep it, as does an
+Ultra account until it is verified, so a roster can mix accounts that have a
+5h window with accounts that do not. The wire shape was measured on
+2026-10-31: `/api/oauth/usage` returns `"five_hour": null`, and `limits[]`
+loses its `kind: "session"` entry. `internal/oauth/testdata/usage_ultra_no_five_hour.json`
+is that response verbatim.
+
+**Decisions needed no change.** 04§1.18's `truthyMap` gate already drops a
+null `five_hour`, so the persisted usage map has no `five_hour` key, and
+`RelevantWindows`, `AccountHeadroom`, the strategies, the autoswitch engine and
+the poll policy all work from the windows the account reports.
+`TestBuildUsageResultUltraNoFiveHour` pins the fixture to 7d plus Fable with
+headroom 31.
+
+**Three surfaces assumed a 5h window and now do not:**
+
+- `lockstepUsageWarnings` (02§13, issue #117) compared only rows carrying both
+  windows, so two slots of the same Ultra account were never flagged. A row
+  with no `five_hour` key is now compared on its 7d pct and `resets_at` alone.
+  Its key has two fields against a 5h row's four, so the two kinds never match
+  each other. A row that has a 5h window keeps the original rule, including
+  the idle-window skip.
+- The Next best header's counting note (A18) named `5h` unconditionally.
+  `countingNote` now names it only when some candidate reports a 5h window,
+  or when no candidate reports any window at all. An all-Ultra roster reads
+  `counting 7d`.
+- `formatUsageLines` and the TUI's `usageRows` read the raw usage map and
+  coerced a non-numeric pct to 0, while `projectWindow` drops such a window.
+  A `five_hour` object whose `utilization` is null (A1 keeps it as
+  `{"pct": null}`) therefore printed a fabricated `5h 0%`. Both renderers now
+  skip a 5h/7d window whose pct is not numeric, so they agree with the
+  decision projection. The persisted form and `--json`, which emits
+  `"fiveHour":{"pct":null}` as a faithful rendering of the wire, are
+  unchanged.
+
+Reverting each change reddens its test:
+
+- the lockstep row requirement reddens
+  `TestLockstepComparesRowsWithoutFiveHourOnSevenDay`;
+- the unconditional `5h` reddens `TestCandidatesHeaderDropsFiveHourWithoutOne`;
+- the two renderer guards redden
+  `TestFormatUsageLines_NullPctWindowHasNoRow` and
+  `TestUsageRowsNullPctWindowProducesNoRow`.
+
+`docs/ultra-plan-investigation.md` records the investigation and the
+remaining options, such as a plan badge read from `planDisplayName`.
+
+## A26. The rate-limit hold (Go-side deviation from Python)
+
+Measured on asus-01 on 2026-11-23 (cswap 0.1.10): Account-24's usage fetches
+answered `http-429` ("per-token usage budget reached") for an hour while
+about ten Claude Code sessions ran on its token. Python's rule (05§7) trusts
+a last good reading for `TRUST_MAX_AGE_S` (1h) while fetches fail, then
+counts `unhealthy_ticks` and fails over. So at the hour mark cswap failed
+over to Account-14. Account-24 was at 24% of a weekly window and 14 was at
+13%. The log shows 1,276 such 429s and the same blind hop repeated on
+Nov 21–22 (17→18, 18→20, 20→23). A 429 from the usage endpoint says nothing
+about the account's quota, and a failover lands on a token that may soon be
+refused too.
+
+The Go engine adds a hold (`internal/autoswitch/ratelimit.go`). The tick does
+not count an unknown active account as unhealthy when all of these hold:
+
+- the last fetch failed with `http-429` and there is no sentinel state;
+- the last good reading has no 5h window. A 5h window can exhaust within the
+  hold, so an account that reports one keeps the original 1h failover;
+- the reading is at most `RateLimitHoldMaxS` (3h) old;
+- its binding pct is below `threshold - usage.EscalationMarginPct` (15).
+
+While held, the tick emits `no-switch` with reason `active-rate-limited`,
+resets the unhealthy counter, and crawls at `max(interval,
+NoResetFallbackS)` like idle-hold. The collector also skips its
+all-candidate escalation fetch, which unknown active usage otherwise
+triggers every tick: the hold will not fail over, so it needs no fresh
+candidate readings. The store's own failure backoff (Retry-After honored,
+exponential to 10 min) is unchanged. Past the cap, or when any condition
+fails, the original counting and failover apply.
+
+Reverting each piece reddens a test in `ratelimit_test.go`:
+
+- the tick hold, and the slow cadence, redden
+  `TestRateLimitHoldKeepsWeeklyOnlyAccount`;
+- the escalation skip reddens `TestRateLimitHoldSkipsCandidateEscalation`.
+  An http-500 control in the same test proves it observes the escalation
+  fetch;
+- the age cap reddens `TestRateLimitHoldExpiresToFailover`;
+- the 5h, margin, and 429-only conditions redden the `has 5h window`,
+  `near threshold`, and `other error` cases of
+  `TestRateLimitHoldDoesNotApply`.

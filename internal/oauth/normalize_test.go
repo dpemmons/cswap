@@ -7,6 +7,7 @@ package oauth
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 )
@@ -163,5 +164,45 @@ func TestBuildUsageResultEmptyReturnsNil(t *testing.T) {
 	}
 	if got := buildUsageResult(nil, normNow); got != nil {
 		t.Errorf("nil raw = %v, want nil", got)
+	}
+}
+
+// TestBuildUsageResultUltraNoFiveHour feeds a real /api/oauth/usage response
+// from a verified Ultra account, captured 2026-10-31: "five_hour" is null and
+// limits[] carries no "session" entry. The account normalizes to its 7d window
+// plus the Fable weekly window, with no five_hour key, and its headroom comes
+// from 7d alone.
+func TestBuildUsageResultUltraNoFiveHour(t *testing.T) {
+	data, err := os.ReadFile("testdata/usage_ultra_no_five_hour.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := buildUsageResult(rawJSON(t, string(data)), normNow)
+
+	if _, has := got["five_hour"]; has {
+		t.Errorf("five_hour key present for a null raw window: %#v", got["five_hour"])
+	}
+	sd, ok := got["seven_day"].(map[string]any)
+	if !ok {
+		t.Fatalf("seven_day missing: %#v", got)
+	}
+	if n, ok := sd["pct"].(json.Number); !ok || n.String() != "69.0" {
+		t.Errorf("seven_day pct = %#v, want json.Number(69.0) uncoerced", sd["pct"])
+	}
+	scoped, _ := got["scoped"].([]any)
+	if len(scoped) != 1 || scoped[0].(map[string]any)["name"] != "Fable" {
+		t.Errorf("scoped = %#v, want the single Fable window", got["scoped"])
+	}
+
+	u := NewUsage(got)
+	if u.FiveHour != nil {
+		t.Errorf("projected FiveHour = %+v, want nil", u.FiveHour)
+	}
+	ws := RelevantWindows(u, nil)
+	if len(ws) != 1 || ws[0].Label != "7d" {
+		t.Errorf("RelevantWindows = %+v, want only 7d", ws)
+	}
+	if h := AccountHeadroom(u, nil); h == nil || *h != 31 {
+		t.Errorf("AccountHeadroom = %v, want 31", h)
 	}
 }

@@ -147,8 +147,9 @@ func projectSpend(v any) *Spend {
 }
 
 // RelevantWindows returns every (label, pct, resets_at) window that gates this
-// account: always 5h and 7d, plus each named scoped window when models is
-// non-empty. Matching is case-insensitive; the sentinel "all" (any case)
+// account: 5h and 7d whenever the account reports them (a verified Ultra
+// account has no 5h window: its API response carries "five_hour": null), plus
+// each named scoped window when models is non-empty. Matching is case-insensitive; the sentinel "all" (any case)
 // matches every scoped window. Scoped windows use the display_name as label.
 // spend is deliberately excluded (a separate axis).
 func RelevantWindows(u *Usage, models []string) []RelevantWindow {

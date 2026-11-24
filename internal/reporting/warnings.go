@@ -59,6 +59,12 @@ func duplicateAccountWarnings(s *store.Store, infos []AccountInfo) []string {
 // lockstep — identical 5h AND 7d pct with identical reset timestamps (spec
 // 02§13). Only rows where both windows carry a non-null resets_at and pct are
 // compared; API-key slots carry sentinel usage and never reach the comparison.
+//
+// Go-side extension: a row with no 5h window at all (a verified Ultra account,
+// whose API response carries "five_hour": null) is compared on its 7d window
+// alone, since that is all the account reports. Its key has two fields against
+// a 5h row's four, so the two kinds never match each other. A row that HAS a 5h
+// window keeps the original rule, idle-window skip included.
 func lockstepUsageWarnings(infos []AccountInfo, entries map[string]usage.UsageEntry) []string {
 	seen := map[string]string{}
 	var out []string
@@ -73,21 +79,26 @@ func lockstepUsageWarnings(infos []AccountInfo, entries map[string]usage.UsageEn
 		if !ok {
 			continue
 		}
-		h5, ok5 := u["five_hour"].(map[string]any)
 		d7, ok7 := u["seven_day"].(map[string]any)
-		if !ok5 || !ok7 {
+		if !ok7 {
 			continue
 		}
-		p5, p5ok := h5["pct"]
-		r5, r5ok := h5["resets_at"].(string)
 		p7, p7ok := d7["pct"]
 		r7, r7ok := d7["resets_at"].(string)
-		// Both windows must carry a non-null pct and resets_at; two idle 0% rows
-		// with nothing scheduled are indistinguishable and never flagged.
-		if !p5ok || p5 == nil || !p7ok || p7 == nil || !r5ok || r5 == "" || !r7ok || r7 == "" {
+		if !p7ok || p7 == nil || !r7ok || r7 == "" {
 			continue
 		}
-		key := lockstepKey(p5) + "|" + r5 + "|" + lockstepKey(p7) + "|" + r7
+		key := lockstepKey(p7) + "|" + r7
+		if h5, ok5 := u["five_hour"].(map[string]any); ok5 {
+			p5, p5ok := h5["pct"]
+			r5, r5ok := h5["resets_at"].(string)
+			// A 5h window must carry a non-null pct and resets_at; two idle 0%
+			// rows with nothing scheduled are indistinguishable and never flagged.
+			if !p5ok || p5 == nil || !r5ok || r5 == "" {
+				continue
+			}
+			key = lockstepKey(p5) + "|" + r5 + "|" + key
+		}
 		if other, exists := seen[key]; exists {
 			out = append(out, "Account-"+other+" and Account-"+snum+
 				" report identical usage and reset times — they may be the same account "+

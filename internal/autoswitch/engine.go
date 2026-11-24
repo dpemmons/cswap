@@ -74,6 +74,7 @@ type Engine struct {
 	blockedWaitLong bool
 	idleHoldSince   *float64
 	idleHoldSlow    bool
+	rateLimitSlow   bool
 	modelCheckDone  bool
 }
 

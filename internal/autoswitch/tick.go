@@ -41,6 +41,7 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 	e.sleepUntilTS = nil
 	e.blockedWaitLong = false
 	e.idleHoldSlow = false
+	e.rateLimitSlow = false
 	s := e.currentSettings()
 
 	state := e.readState()
@@ -145,6 +146,16 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 			}
 		} else {
 			e.idleHoldSince = nil
+		}
+		// Unknown only because the usage endpoint is rate-limiting the token:
+		// hold on the last good reading rather than fail over blind (A26).
+		if pct, ok := rateLimitHold(entries[cur], s.Threshold, e.models); ok {
+			e.unhealthyTicks = 0
+			e.rateLimitSlow = true
+			e.emit(NoSwitchEvent{Ts: e.nowISO(), Reason: "active-rate-limited",
+				Detail: fmt.Sprintf("usage endpoint rate-limited (http-429); last seen %s%% used %.0fm ago, holding up to %.0fh",
+					pctLabel(pct), *entries[cur].AgeS/60, RateLimitHoldMaxS/3600)})
+			return NoAction, nil
 		}
 		e.unhealthyTicks++
 		if e.unhealthyTicks < s.UnhealthyTicks {

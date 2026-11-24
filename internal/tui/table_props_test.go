@@ -654,7 +654,7 @@ func TestCountedColumnNeverDropped(t *testing.T) {
 // that some row reports, is a column of the header.
 func TestPanelHeaderAgreesWithItsCountingNote(t *testing.T) {
 	for _, r := range tableCorpus() {
-		note := countingNote(r.models)
+		note := countingNote(r.models, true)
 		for width := 1; width <= tableSweepMax; width++ {
 			tr, ok := renderRoster(t, r, panelSurface, width)
 			if !ok {

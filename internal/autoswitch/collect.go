@@ -64,8 +64,12 @@ func (e *Engine) collectScheduledUsage(current string, quarantined map[string]bo
 
 	activeValue := usageMap[current]
 	activeHeadroom := accountHeadroom(usageDict(activeValue), e.models)
+	// A rate-limit hold (A26) will not fail over, so it needs no fresh
+	// candidate readings: fetching every candidate each tick is exactly the
+	// burst the hold exists to avoid.
+	_, held := rateLimitHold(entries[current], threshold, e.models)
 	escalate := len(candidates) > 0 &&
-		((activeHeadroom == nil && !isTokenExpired(activeValue)) ||
+		((activeHeadroom == nil && !isTokenExpired(activeValue) && !held) ||
 			(activeHeadroom != nil && 100.0-*activeHeadroom >= threshold-usage.EscalationMarginPct))
 	if escalate {
 		fetch := map[string]bool{current: true}

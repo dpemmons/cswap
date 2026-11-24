@@ -1223,6 +1223,17 @@ form intended for cron. Switching proactively (while the old account is still
 valid) is what keeps the change safe under the macOS Keychain propagation
 latency.
 
+When the active account's usage cannot be read, `auto` keeps deciding on the
+last good reading for up to an hour, then counts `autoswitch.unhealthyTicks`
+ticks (`active-usage-unknown`) and fails over. One case is exempt: if the
+reads are failing with `http-429` (the usage endpoint's per-token request
+budget, which Claude Code shares, is spent), the account reports no 5-hour
+window, and its last reading was more than 15 points below the threshold,
+`auto` holds instead (`active-rate-limited`). It slows to one tick every five
+minutes and fetches no candidates while it waits. The hold lasts until a read
+succeeds or the last reading is three hours old; after that, normal
+unhealthy counting and failover resume.
+
 Which accounts qualify as targets is governed by the threshold, hysteresis,
 cooldown, and quarantine rules; the order in which qualifying targets are
 tried is governed by `autoswitch.strategy` — most headroom first (`best`,
@@ -1754,6 +1765,9 @@ uncounted on the currently configured axis, so a dimmed heading and the
 header's own `Next best · counting 5h, 7d` note (`Next best · counting 5h, 7d, Fable` with
 `autoswitch.model` set; `Next best · counting 5h, 7d, all models` for the
 `all` sentinel) always agree about which columns matter to the ranking.
+The note names `5h` only when some listed account reports a 5-hour window.
+A verified Ultra account has none, so a panel listing only such accounts
+reads `Next best · counting 7d`.
 
 No line of the table ever wraps, regardless of terminal width. A table that
 does not fit narrows one reduction at a time, re-measuring after each: the
