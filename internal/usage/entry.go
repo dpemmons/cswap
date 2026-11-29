@@ -24,6 +24,11 @@ type FetchRecord struct {
 	Error       string
 	RetryAfterS *float64
 	Sentinel    string
+	// Active marks a reading of the account the default login was using, the
+	// only readings whose movement is this machine's burn (DESIGN A28). Tier
+	// is the credential's rate-limit tier, which groups learned rates.
+	Active bool
+	Tier   string
 }
 
 // UsageEntry is the read model of one account's usage state at collect time
@@ -44,6 +49,13 @@ type UsageEntry struct {
 	Last429At           *float64
 	AuthDeadStrikes     int
 	TrustExtended       bool
+	// History is the kept sample of past good readings, oldest first, that
+	// ProjectedPct measures burn rates from (DESIGN A28).
+	History []Sample
+	// Tier is the account's last known rate-limit tier; Burns is the
+	// machine-wide burn log, oldest first, shared by every entry of a read.
+	Tier  string
+	Burns []BurnRecord
 }
 
 // Fresh reports whether lastGood is younger than ttl (04§2.4). Callers pass

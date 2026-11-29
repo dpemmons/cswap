@@ -107,7 +107,7 @@ func TestSave_Roundtrip(t *testing.T) {
 	custom := AutoSwitchSettings{
 		Threshold: 85.0, IntervalSeconds: 60.0, CooldownSeconds: 60.0,
 		HysteresisPct: 10.0, Strategy: "best", IncludeAPIKeyAccounts: false,
-		UnhealthyTicks: 3, Model: nil,
+		UnhealthyTicks: 3, BurnPercentile: 75.0, BurnHistoryHours: 12.0, Model: nil,
 	}
 	if err := Save(root, custom); err != nil {
 		t.Fatal(err)
@@ -175,7 +175,7 @@ func TestSettingSpecs_CoversEveryField(t *testing.T) {
 	want := map[string]bool{
 		"Threshold": true, "IntervalSeconds": true, "CooldownSeconds": true,
 		"HysteresisPct": true, "Strategy": true, "IncludeAPIKeyAccounts": true,
-		"UnhealthyTicks": true, "Model": true,
+		"UnhealthyTicks": true, "BurnPercentile": true, "BurnHistoryHours": true, "Model": true,
 	}
 	got := map[string]bool{}
 	for _, s := range SettingSpecs {

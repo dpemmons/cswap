@@ -18,7 +18,9 @@ import (
 // truly-blocked / idle-hold cadence is max(interval, 300); everything else is
 // the ±10% jittered interval. The rate-limit hold (DESIGN A26) crawls at the
 // idle-hold cadence: the endpoint is refusing us, so polling faster only adds
-// requests to the budget that is already spent.
+// requests to the budget that is already spent. It never sleeps past the
+// moment the projection reaches the threshold (A28), so the switch it holds
+// off is not late by a crawl interval.
 func (e *Engine) nextDelay(outcome TickOutcome) float64 {
 	interval := e.currentSettings().IntervalSeconds
 	switch {
@@ -31,7 +33,9 @@ func (e *Engine) nextDelay(outcome TickOutcome) float64 {
 			return math.Max(interval, NoResetFallbackS)
 		}
 		// Blocked on something resolvable — keep the normal jittered cadence.
-	case outcome == NoAction && (e.idleHoldSlow || e.rateLimitSlow):
+	case outcome == NoAction && e.rateLimitSlow:
+		return math.Max(interval, math.Min(NoResetFallbackS, e.rateLimitCrossS))
+	case outcome == NoAction && e.idleHoldSlow:
 		return math.Max(interval, NoResetFallbackS)
 	}
 	return interval * (0.9 + 0.2*e.rng())

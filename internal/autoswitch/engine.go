@@ -75,6 +75,10 @@ type Engine struct {
 	idleHoldSince   *float64
 	idleHoldSlow    bool
 	rateLimitSlow   bool
+	// rateLimitCrossS is, while rateLimitSlow, the seconds until the active
+	// account's projection reaches the threshold (DESIGN A28): the slow cadence
+	// never sleeps past it.
+	rateLimitCrossS float64
 	modelCheckDone  bool
 }
 

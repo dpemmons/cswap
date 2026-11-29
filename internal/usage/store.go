@@ -48,34 +48,47 @@ func (s *Store) now() float64 { return clock.Seconds(s.clk) }
 
 // -- raw I/O ---------------------------------------------------------------
 
-// readRows returns the accounts map (values are the raw per-row objects,
-// usually map[string]any). Missing, unreadable, corrupt, non-dict, or
-// schemaVersion != 2 files read as an empty map (04§2.1 legacy handling).
-func (s *Store) readRows() map[string]any {
+// fileState is usage.json's content: the per-account rows (values are the raw
+// per-row objects, usually map[string]any) and the machine-wide burn log
+// (DESIGN A28), carried through every writer so none drops it.
+type fileState struct {
+	rows map[string]any
+	burn []any
+}
+
+// readFile reads usage.json. Missing, unreadable, corrupt, non-dict, or
+// schemaVersion != 2 files read as empty (04§2.1 legacy handling).
+func (s *Store) readFile() fileState {
+	empty := fileState{rows: map[string]any{}}
 	data, err := os.ReadFile(s.path)
 	if err != nil {
-		return map[string]any{}
+		return empty
 	}
 	var raw any
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return map[string]any{}
+		return empty
 	}
 	top, ok := raw.(map[string]any)
 	if !ok || !numEqualsInt(top["schemaVersion"], SchemaVersion) {
-		return map[string]any{}
+		return empty
 	}
 	accounts, ok := top["accounts"].(map[string]any)
 	if !ok {
-		return map[string]any{}
+		return empty
 	}
-	return accounts
+	burn, _ := top["burnLog"].([]any)
+	return fileState{rows: accounts, burn: burn}
 }
 
-func (s *Store) writeRows(rows map[string]any) error {
-	return atomicfile.WriteJSON(s.path, map[string]any{
+func (s *Store) writeFile(f fileState) error {
+	top := map[string]any{
 		"schemaVersion": SchemaVersion,
-		"accounts":      rows,
-	}, atomicfile.Opts{})
+		"accounts":      f.rows,
+	}
+	if len(f.burn) > 0 {
+		top["burnLog"] = f.burn
+	}
+	return atomicfile.WriteJSON(s.path, top, atomicfile.Opts{})
 }
 
 // matches reports whether a stored row's identity equals id (04§2.5 _matches):
@@ -108,7 +121,9 @@ func freshRow(id Identity) map[string]any {
 // UsageEntry. Reads are lock-free.
 func (s *Store) Entries(ids map[string]Identity) map[string]UsageEntry {
 	now := s.now()
-	rows := s.readRows()
+	file := s.readFile()
+	rows := file.rows
+	burns := parseBurnLog(file.burn)
 	out := make(map[string]UsageEntry, len(ids))
 	for num, id := range ids {
 		row := rows[num]
@@ -148,6 +163,9 @@ func (s *Store) Entries(ids map[string]Identity) map[string]UsageEntry {
 			Last429At:           numPtr(m["last429At"]),
 			AuthDeadStrikes:     intOf(m["authDeadStrikes"]),
 			TrustExtended:       trustExtended,
+			History:             parseHistory(m["history"]),
+			Tier:                stringOf(m["tier"]),
+			Burns:               burns,
 		}
 	}
 	return out
@@ -158,19 +176,25 @@ func (s *Store) Entries(ids map[string]Identity) map[string]UsageEntry {
 // mutate read-modify-writes rows for nums under the lock. A row whose stored
 // identity mismatches is replaced with a fresh one first (04§2.5 _mutate).
 func (s *Store) mutate(ids map[string]Identity, nums []string, mutator func(num string, row map[string]any)) error {
+	return s.mutateFile(ids, nums, func(num string, row map[string]any, _ *fileState) { mutator(num, row) })
+}
+
+// mutateFile is mutate with the whole file in hand, for a writer that also
+// updates the burn log.
+func (s *Store) mutateFile(ids map[string]Identity, nums []string, mutator func(num string, row map[string]any, f *fileState)) error {
 	lock := filelock.New(s.lockPath, 0)
 	return lock.With(func() error {
-		rows := s.readRows()
+		f := s.readFile()
 		for _, num := range nums {
 			id := ids[num]
-			row, _ := rows[num].(map[string]any)
-			if !matches(rows[num], id) {
+			row, _ := f.rows[num].(map[string]any)
+			if !matches(f.rows[num], id) {
 				row = freshRow(id)
-				rows[num] = row
+				f.rows[num] = row
 			}
-			mutator(num, row)
+			mutator(num, row, &f)
 		}
-		return s.writeRows(rows)
+		return s.writeFile(f)
 	})
 }
 
@@ -218,7 +242,8 @@ func (s *Store) reserve(nums []string, ids map[string]Identity, eligible func(ro
 	var won []string
 	lock := filelock.New(s.lockPath, 0)
 	err := lock.With(func() error {
-		rows := s.readRows()
+		f := s.readFile()
+		rows := f.rows
 		for _, num := range nums {
 			id := ids[num]
 			row, _ := rows[num].(map[string]any)
@@ -233,7 +258,7 @@ func (s *Store) reserve(nums []string, ids map[string]Identity, eligible func(ro
 			won = append(won, num)
 		}
 		if len(won) > 0 {
-			return s.writeRows(rows)
+			return s.writeFile(f)
 		}
 		return nil
 	})
@@ -261,13 +286,20 @@ func (s *Store) Record(outcomes map[string]FetchRecord, ids map[string]Identity)
 	for n := range effective {
 		nums = append(nums, n)
 	}
-	return s.mutate(ids, nums, func(num string, row map[string]any) {
+	return s.mutateFile(ids, nums, func(num string, row map[string]any, f *fileState) {
 		rec := effective[num]
 		row["lastAttemptAt"] = now
 		delete(row, "claimedAt") // the fetch landed: release the claim
 		if rec.Error == "" {
 			row["lastGood"] = rec.Usage
 			row["fetchedAt"] = now
+			if rec.Tier != "" {
+				row["tier"] = rec.Tier
+			}
+			if rec.Active {
+				f.burn = recordBurns(f.burn, row, num, rec.Usage, now)
+			}
+			appendHistory(row, rec.Usage, now, rec.Active)
 			row["consecutiveFailures"] = 0
 			row["lastError"] = nil
 			row["backoffUntil"] = nil

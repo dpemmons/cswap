@@ -33,8 +33,8 @@ const (
 	// IdleHoldMaxS: max elapsed time to hold an owned+expired active token
 	// before resuming unhealthy counting.
 	IdleHoldMaxS = 30 * 60.0
-	// RateLimitHoldMaxS: max age of the last good reading the rate-limit hold
-	// keeps trusting while the usage endpoint answers 429 (Go-side extension,
-	// DESIGN A26).
-	RateLimitHoldMaxS = 3 * 3600.0
+	// maxProjectedPct caps a projected pct below 100 so a projection, being an
+	// estimate, yields a "proactive" trigger and never an "at-limit" one
+	// (DESIGN A28).
+	maxProjectedPct = 99.9
 )

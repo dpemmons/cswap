@@ -19,7 +19,7 @@ import (
 // carries decision values (dict | sentinel string | nil); headroom the derived
 // per-account headroom (nil = unknown). threshold is the tick-snapshot value so
 // fetch and decision agree even if ApplyThreshold lands mid-tick (05§22).
-func (e *Engine) collectScheduledUsage(current string, quarantined map[string]bool, threshold float64) (
+func (e *Engine) collectScheduledUsage(current string, quarantined map[string]bool, threshold float64, burn usage.BurnOpts) (
 	map[string]usage.UsageEntry, map[string]any, map[string]*float64,
 ) {
 	now := e.nowSeconds()
@@ -64,12 +64,18 @@ func (e *Engine) collectScheduledUsage(current string, quarantined map[string]bo
 
 	activeValue := usageMap[current]
 	activeHeadroom := accountHeadroom(usageDict(activeValue), e.models)
-	// A rate-limit hold (A26) will not fail over, so it needs no fresh
-	// candidate readings: fetching every candidate each tick is exactly the
-	// burst the hold exists to avoid.
-	_, held := rateLimitHold(entries[current], threshold, e.models)
+	// While the endpoint rate-limits the active token, its projected reading
+	// decides (A26, A28), exactly as the tick will: far from the threshold the
+	// engine holds and needs no fresh candidate readings — fetching every
+	// candidate each tick is the burst the hold exists to avoid — and near it a
+	// switch is coming, so candidates are refreshed for it.
+	if proj, ok := rateLimitedProjection(entries[current], e.models, burn); ok {
+		if ph := projectedHeadroom(proj.Pct); activeHeadroom == nil || *ph < *activeHeadroom {
+			activeHeadroom = ph
+		}
+	}
 	escalate := len(candidates) > 0 &&
-		((activeHeadroom == nil && !isTokenExpired(activeValue) && !held) ||
+		((activeHeadroom == nil && !isTokenExpired(activeValue)) ||
 			(activeHeadroom != nil && 100.0-*activeHeadroom >= threshold-usage.EscalationMarginPct))
 	if escalate {
 		fetch := map[string]bool{current: true}

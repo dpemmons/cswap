@@ -3190,6 +3190,10 @@ remaining options, such as a plan badge read from `planDisplayName`.
 
 ## A26. The rate-limit hold (Go-side deviation from Python)
 
+*A28 replaces this hold's 3h age cap and its threshold-minus-15 condition
+with a burn-rate projection. The 429-only and no-5h-window conditions, the
+slow cadence and the escalation skip stand.*
+
 Measured on asus-01 on 2026-11-23 (cswap 0.1.10): Account-24's usage fetches
 answered `http-429` ("per-token usage budget reached") for an hour while
 about ten Claude Code sessions ran on its token. Python's rule (05§7) trusts
@@ -3219,17 +3223,9 @@ candidate readings. The store's own failure backoff (Retry-After honored,
 exponential to 10 min) is unchanged. Past the cap, or when any condition
 fails, the original counting and failover apply.
 
-Reverting each piece reddens a test in `ratelimit_test.go`:
-
-- the tick hold, and the slow cadence, redden
-  `TestRateLimitHoldKeepsWeeklyOnlyAccount`;
-- the escalation skip reddens `TestRateLimitHoldSkipsCandidateEscalation`.
-  An http-500 control in the same test proves it observes the escalation
-  fetch;
-- the age cap reddens `TestRateLimitHoldExpiresToFailover`;
-- the 5h, margin, and 429-only conditions redden the `has 5h window`,
-  `near threshold`, and `other error` cases of
-  `TestRateLimitHoldDoesNotApply`.
+The tests that pinned this section were rewritten with the code under A28,
+whose list names them. The age-cap test and the `near threshold` case went
+with the cap and the margin.
 
 ## A27. Forced refresh, config-dir logins, and stale readings after an add (Go-side deviation from Python)
 
@@ -3345,3 +3341,147 @@ Reverting each piece reddens a named test:
 One check is redundant by design: a dead-token slot is skipped twice under
 force, once as a sentinel and once by `ReserveForced`. Removing either one
 alone leaves `TestCollect_ForcedSkipsDeadToken` green.
+
+## A28. The rate-limit hold projects a measured burn rate (Go-side deviation from Python)
+
+Measured on asus-01 on 2026-11-27 (cswap 0.1.11). Slot 11 read 73% weekly at
+21:45. Every later usage fetch answered `http-429` until 01:54. Claude Code
+sessions logged "You've hit your weekly limit" from 23:45:39, and the reset
+they named matched slot 11's window. A26 held the account the whole time:
+73% was under the 75% bar, and the reading was under three hours old. Ten
+sessions burned the 27 remaining points in two hours, about 13.5% an hour. A
+weekly window can move far in a few hours after all.
+
+The hold now decides on a projection (`usage.Project`), wired in by
+`autoswitch.rateLimitedProjection`. No rate is assumed: every rate it uses is
+one cswap measured.
+
+- **History.** Each successful `Record` keeps a compact sample in the row's
+  `history`: the time, whether the account was the default login's
+  (`FetchRecord.Active`, set by the reporting collector from `IsActive`), and
+  each window's label, pct and reset epoch. Samples are spaced at least
+  `HistoryMinGapS` (5m) apart, pruned after `HistoryMaxAgeS` (4h), and capped
+  at `HistoryMaxSamples` (48). `ClearDeadToken` keeps the history, as it
+  keeps the reading.
+- **Burn log.** An active reading at least `MinRateSpanS` (20m) after an
+  active sample of the same window period appends the measured rate to the
+  file's top-level `burnLog`: account, label, tier and rate. The anchor must
+  lie in the unbroken run of active samples ending at the reading: an
+  inactive sample ends the search, so a rate never spans time the account sat
+  idle as a candidate. The tier is the
+  credential's `rateLimitTier`, else its `subscriptionType`. "The same window
+  period" means the same label, with resets within `ResetMatchS`, because the
+  endpoint jitters fractional seconds. Records are kept at most one per
+  account and window per `MinRateSpanS`, so they do not overlap; a falling
+  reading records nothing. The log is pruned after a day and capped at
+  `BurnLogMaxPerWindow` (100) records per window label and tier, which holds
+  a day at the densest recording rate, so the age bound is the one that
+  binds (`autoswitch.burnHistoryHours` is at most 24). Every writer of
+  `usage.json` carries it through (the `fileState` read/write pair).
+- **Rate.** For each relevant window, the largest of the sources available:
+  - the account's own rate, from its oldest same-period sample at least
+    `MinRateSpanS` before the reading within the unbroken run of active
+    samples ending there. Idle candidate samples are not its burn; counting
+    them would read a just-switched-in account as 0%/h and hold it with no
+    end;
+  - the machine's most recent burn record for that label and tier taken
+    within `RecentLoadS` (2h) before the reading. Right after a switch this is
+    the previous account's rate: the same sessions carry their load across.
+    Recency is measured from the reading, not from now, because nothing can
+    record a new rate while the active token is refused, and a rate that
+    expired partway through a long blind stretch would drop the projection;
+  - the `autoswitch.burnPercentile` (default 90) percentile of the machine's
+    records for that label and tier within `autoswitch.burnHistoryHours`
+    (default 4) before the reading, once there are `MinBurnRecords` (6, about
+    two hours of active measurement). Burn rate is about the current load,
+    the sessions running now; a longer history mostly averages in load that
+    no longer applies.
+- **Cold start.** With no source for some relevant window, there is no
+  projection (a window that cannot be bounded leaves nothing to hold on), and
+  the engine counts unhealthy ticks and fails over as Python did.
+- **Projection.** For each relevant window, its pct plus its rate times the
+  reading's age; the projection is the largest of those. A window whose reset
+  falls inside the reading's age restarted from zero there, and is projected
+  from the reset instead. `HoursUntil` follows the same rule.
+- **Decisions.** These apply while the most recent fetch failed with
+  `http-429`, the reading has no 5h window, and the reading is not already at
+  its limit. A measured 100% needs no estimate, and it keeps its at-limit
+  switch (inside trust) or its unhealthy counting and failover (past trust).
+  - After trust lapses: below the threshold, hold (`active-rate-limited`),
+    with no fixed age cap; the event names the rate and its source. At or
+    above it, switch now as a `proactive` trigger. The unhealthy count keeps
+    running underneath, so if the proactive gates refuse every candidate
+    (late in the week, when every other account is above the threshold too),
+    the ungated failover still comes after `UnhealthyTicks`, as it did before.
+  - Inside the trust hour: the projection replaces the trusted reading only
+    when it raises the utilization.
+  - A projection never claims the account is at its limit: it is capped at
+    `maxProjectedPct` (99.9), so the trigger is always `proactive`, which
+    keeps the cooldown and the hysteresis margin.
+  - The collector escalates to a full candidate refresh once the projection
+    is within `EscalationMarginPct` of the threshold, and skips it while
+    farther away.
+  - The hold's slow cadence never sleeps past the projected crossing
+    (`rateLimitCrossS`, from `usage.HoursUntil`).
+
+The constants that remain bound storage and the resolution of a measurement,
+not a rate: the history and burn-log limits, the 20-minute minimum span
+(readings are whole percents), the 2-hour recency of the machine's last
+rate, and the 6-record minimum for a percentile. The percentile and its
+history window are settings.
+
+Accepted error: rates measure the load on this machine. Another machine
+using the same accounts would add movement the history attributes to this
+one. In practice the accounts are not shared, so that error is accepted.
+
+Projecting from Claude Code's own "hit your limit" transcript messages was
+considered and rejected: that text and its transcript format are
+undocumented, and attributing a message to an account is guesswork.
+
+Reverting each piece reddens a named test:
+
+- the hold below the threshold, its slow cadence and its rate note:
+  `TestRateLimitHoldKeepsAccountFarFromThreshold`. No fixed age cap:
+  `TestRateLimitHoldHasNoFixedAgeCap`;
+- no projection without a measured rate: `TestRateLimitColdStartFailsOver`
+  and `TestProjectNeedsAMeasuredRate`. Every window bounded:
+  `TestProjectNeedsEveryWindowBounded`;
+- the switch on a projection past the threshold:
+  `TestRateLimitProjectionSwitchesBeforeTheLimit`. The measured rate deciding
+  it: `TestRateLimitProjectionUsesTheMeasuredRate`. The failover underneath
+  it: `TestRateLimitProjectionFallsBackToFailover`;
+- the sources: own, `TestProjectOwnRate`, and its active run,
+  `TestProjectOwnRateIgnoresIdleSamples` and `TestRateLimitIdleHistoryIsNotARate`;
+  recent, its tier and its 2-hour limit, `TestProjectRecentRate`, and its
+  anchoring to the reading, `TestProjectRecentRateHoldsThroughALongBlindStretch`; the percentile, its minimum count, its
+  history window and its nearest rank, `TestProjectPercentile`. The largest
+  winning: `TestProjectTakesTheLargestSource`. The setting reaching the
+  engine: `TestRateLimitProjectionUsesConfiguredPercentile`;
+- the burn log: active-only, its anchor and falling readings,
+  `TestRecordBurnsSkipsInactiveAndFalling`; never across an idle stretch,
+  `TestRecordBurnsStopsAtIdleStretch`; the per-window cap,
+  `TestBurnLogCapIsPerWindow`; the measured rate and spacing,
+  `TestRecordBurnsMeasuresActiveReadings`; surviving every other writer,
+  `TestBurnLogSurvivesOtherWriters`; the collector marking active readings
+  and tiers, `TestCollect_RecordsActiveBurnWithTier`;
+- leaving a measured at-limit reading alone, past trust:
+  `TestRateLimitAtLimitReadingPastTrustCountsUnhealthy`. Inside trust,
+  `TestRateLimitMeasuredAtLimitStaysAtLimit` reddens only when both the guard
+  and the raise-only comparison are reverted, because either one alone keeps
+  the at-limit trigger;
+- the projection inside trust: `TestRateLimitProjectionAppliesInsideTrust`;
+- the 99.9 cap: `TestRateLimitProjectionNeverClaimsAtLimit`;
+- the restart at a window reset, in `Project` and `HoursUntil`:
+  `TestProjectRestartsAtReset`. The largest across windows, when the lower
+  reading projects higher: `TestProjectLowerWindowCanBind`;
+- the minimum span and the window-period match for the account's own rate:
+  the `too recent` and `earlier window` cases of
+  `TestProjectIgnoresUnusableOwnSamples`. The reset tolerance:
+  `TestProjectMatchesJitteredReset`;
+- spacing, pruning and the cap on history: `TestAppendHistorySpacingPruneAndCap`.
+  `Record` keeping samples and the tier: `TestRecordKeepsHistory`;
+- the collector's escalation gate:
+  `TestRateLimitProjectionGatesCandidateEscalation`. The wake for the
+  crossing: `TestRateLimitHoldWakesForTheCrossing`;
+- the 5h and 429-only conditions: the `has 5h window` and `other error` cases
+  of `TestRateLimitProjectionDoesNotApply`.

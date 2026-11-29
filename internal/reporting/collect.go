@@ -113,6 +113,13 @@ func collectUsageEntries(s *store.Store, infos []AccountInfo, fetch, force map[s
 				fetchInfos = append(fetchInfos, infoByNum[num])
 			}
 			records := runUsageFetches(s, fetchInfos)
+			for num, rec := range records {
+				// The burn log learns only from the account the default login
+				// is using, grouped by tier (DESIGN A28).
+				rec.Active = infoByNum[num].IsActive
+				rec.Tier = credentialTier(infoByNum[num].Creds)
+				records[num] = rec
+			}
 			_ = st.Record(records, identities)
 			for num, rec := range records {
 				if rec.Sentinel != "" {
@@ -137,6 +144,21 @@ func collectUsageEntries(s *store.Store, infos []AccountInfo, fetch, force map[s
 		out[num] = usage.WithSentinel(entries[num], sentinels[num])
 	}
 	return out
+}
+
+// credentialTier is a credential's rate-limit tier, else its subscription
+// type, else "": what groups learned burn rates, since a percent per hour
+// means a different load on a different plan.
+func credentialTier(creds string) string {
+	data := oauth.ExtractOAuthData(creds)
+	if data == nil {
+		return ""
+	}
+	if t, _ := data["rateLimitTier"].(string); t != "" {
+		return t
+	}
+	t, _ := data["subscriptionType"].(string)
+	return t
 }
 
 // UsageEntriesByAccount builds the info rows and collects usage in one pass,

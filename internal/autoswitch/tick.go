@@ -70,7 +70,8 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 	currentEmail := e.sw.AccountEmail(cur)
 	activeRef := refOf(cur, currentEmail)
 
-	entries, usageMap, headroom := e.collectScheduledUsage(cur, quarantined, s.Threshold)
+	burn := burnOpts(s)
+	entries, usageMap, headroom := e.collectScheduledUsage(cur, quarantined, s.Threshold, burn)
 
 	fetchErrors := map[string]string{}
 	for num, entry := range entries {
@@ -105,13 +106,27 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 
 	activeHeadroom := headroom[cur]
 	var trigger string
+	// A reading still trusted while the endpoint rate-limits the token may be
+	// an hour old: decide on its projection when that is higher (DESIGN A28).
+	projectedNote := ""
+	if activeHeadroom != nil {
+		if proj, ok := rateLimitedProjection(entries[cur], e.models, burn); ok {
+			// Only ever raise utilization: the capped projection must not
+			// lower a reading it is meant to update.
+			if ph := projectedHeadroom(proj.Pct); *ph < *activeHeadroom {
+				projectedNote = fmt.Sprintf(" (projected; usage endpoint rate-limited, last read %s%% %.0fm ago, %s)",
+					pctLabel(100.0-*activeHeadroom), *entries[cur].AgeS/60, rateNote(proj))
+				activeHeadroom = ph
+			}
+		}
+	}
 	if activeHeadroom != nil {
 		e.unhealthyTicks = 0
 		e.idleHoldSince = nil
 		utilization := 100.0 - *activeHeadroom
 		if utilization < s.Threshold {
 			e.emit(NoSwitchEvent{Ts: e.nowISO(), Reason: "below-threshold",
-				Detail: pctLabel(utilization) + "% < " + pctLabel(s.Threshold) + "%"})
+				Detail: pctLabel(utilization) + "% < " + pctLabel(s.Threshold) + "%" + projectedNote})
 			return NoAction, nil
 		}
 		if *activeHeadroom <= 0 {
@@ -148,22 +163,39 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 			e.idleHoldSince = nil
 		}
 		// Unknown only because the usage endpoint is rate-limiting the token:
-		// hold on the last good reading rather than fail over blind (A26).
-		if pct, ok := rateLimitHold(entries[cur], s.Threshold, e.models); ok {
-			e.unhealthyTicks = 0
-			e.rateLimitSlow = true
-			e.emit(NoSwitchEvent{Ts: e.nowISO(), Reason: "active-rate-limited",
-				Detail: fmt.Sprintf("usage endpoint rate-limited (http-429); last seen %s%% used %.0fm ago, holding up to %.0fh",
-					pctLabel(pct), *entries[cur].AgeS/60, RateLimitHoldMaxS/3600)})
-			return NoAction, nil
+		// decide on the projected reading rather than fail over blind (A26,
+		// A28). Below the threshold, hold. At or above it, switch now, before
+		// the limit, as a proactive switch. That keeps the proactive gates
+		// (threshold, hysteresis, cooldown), so the unhealthy count keeps
+		// running underneath: if no candidate qualifies, the ungated failover
+		// still comes after UnhealthyTicks, as for any unreadable account.
+		if proj, ok := rateLimitedProjection(entries[cur], e.models, burn); ok {
+			lastPct := 100.0 - *accountHeadroom(entries[cur].LastGood, e.models)
+			if proj.Pct < s.Threshold {
+				e.unhealthyTicks = 0
+				e.rateLimitSlow = true
+				e.rateLimitCrossS = usage.HoursUntil(entries[cur], e.models, s.Threshold, burn) * 3600
+				e.emit(NoSwitchEvent{Ts: e.nowISO(), Reason: "active-rate-limited",
+					Detail: fmt.Sprintf("usage endpoint rate-limited (http-429); last read %s%% %.0fm ago, projected %s%% < %s%% (%s)",
+						pctLabel(lastPct), *entries[cur].AgeS/60, pctLabel(proj.Pct), pctLabel(s.Threshold), rateNote(proj))})
+				return NoAction, nil
+			}
+			e.unhealthyTicks++
+			if e.unhealthyTicks >= s.UnhealthyTicks {
+				trigger = "failover"
+			} else {
+				activeHeadroom = projectedHeadroom(proj.Pct)
+				trigger = "proactive"
+			}
+		} else {
+			e.unhealthyTicks++
+			if e.unhealthyTicks < s.UnhealthyTicks {
+				e.emit(NoSwitchEvent{Ts: e.nowISO(), Reason: "active-usage-unknown",
+					Detail: fmt.Sprintf("%d/%d before failover", e.unhealthyTicks, s.UnhealthyTicks)})
+				return NoAction, nil
+			}
+			trigger = "failover"
 		}
-		e.unhealthyTicks++
-		if e.unhealthyTicks < s.UnhealthyTicks {
-			e.emit(NoSwitchEvent{Ts: e.nowISO(), Reason: "active-usage-unknown",
-				Detail: fmt.Sprintf("%d/%d before failover", e.unhealthyTicks, s.UnhealthyTicks)})
-			return NoAction, nil
-		}
-		trigger = "failover"
 	}
 
 	if trigger == "proactive" && e.inCooldown(state) {

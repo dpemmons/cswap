@@ -83,6 +83,11 @@ type AutoSwitchSettings struct {
 	Strategy              string
 	IncludeAPIKeyAccounts bool
 	UnhealthyTicks        int
+	// BurnPercentile and BurnHistoryHours shape the learned burn rate the
+	// rate-limit projection uses (DESIGN A28): the percentile of the rates
+	// this machine has measured over the last BurnHistoryHours hours.
+	BurnPercentile   float64
+	BurnHistoryHours float64
 	// Model is a comma-separated model display name list (e.g. "Fable" or
 	// "Fable,Opus"), "all", or nil (account-wide 5h/7d only, the default).
 	Model *string
@@ -100,6 +105,8 @@ func Default() AutoSwitchSettings {
 		Strategy:              "best",
 		IncludeAPIKeyAccounts: false,
 		UnhealthyTicks:        3,
+		BurnPercentile:        90.0,
+		BurnHistoryHours:      4.0,
 		Model:                 nil,
 	}
 }
@@ -160,6 +167,12 @@ var SettingSpecs = []Spec{
 	{Section: "autoswitch", JSONKey: "unhealthyTicks", Field: "UnhealthyTicks", Kind: KindInt,
 		Lo: 1, Hi: 100, Default: 3,
 		Help: "Consecutive failed polls before an account is unhealthy"},
+	{Section: "autoswitch", JSONKey: "burnPercentile", Field: "BurnPercentile", Kind: KindFloat,
+		Lo: 50.0, Hi: 100.0, Default: 90.0,
+		Help: "While usage reads are rate-limited, project with this percentile of the burn rates measured on this machine"},
+	{Section: "autoswitch", JSONKey: "burnHistoryHours", Field: "BurnHistoryHours", Kind: KindFloat,
+		Lo: 1.0, Hi: 24.0, Default: 4.0,
+		Help: "Hours of measured burn rates the projection learns from"},
 	{Section: "autoswitch", JSONKey: "model", Field: "Model", Kind: KindString,
 		Default: nil,
 		Help:    "Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)"},
@@ -352,6 +365,10 @@ func applyField(out *AutoSwitchSettings, field string, value any) {
 		out.IncludeAPIKeyAccounts = value.(bool)
 	case "UnhealthyTicks":
 		out.UnhealthyTicks = value.(int)
+	case "BurnPercentile":
+		out.BurnPercentile = value.(float64)
+	case "BurnHistoryHours":
+		out.BurnHistoryHours = value.(float64)
 	case "Model":
 		if value == nil {
 			out.Model = nil
@@ -377,6 +394,8 @@ func fieldsOf(s AutoSwitchSettings) map[string]any {
 		"Strategy":              s.Strategy,
 		"IncludeAPIKeyAccounts": s.IncludeAPIKeyAccounts,
 		"UnhealthyTicks":        s.UnhealthyTicks,
+		"BurnPercentile":        s.BurnPercentile,
+		"BurnHistoryHours":      s.BurnHistoryHours,
 		"Model":                 model,
 	}
 }

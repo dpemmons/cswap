@@ -1271,14 +1271,57 @@ latency.
 
 When the active account's usage cannot be read, `auto` keeps deciding on the
 last good reading for up to an hour, then counts `autoswitch.unhealthyTicks`
-ticks (`active-usage-unknown`) and fails over. One case is exempt: if the
-reads are failing with `http-429` (the usage endpoint's per-token request
-budget, which Claude Code shares, is spent), the account reports no 5-hour
-window, and its last reading was more than 15 points below the threshold,
-`auto` holds instead (`active-rate-limited`). It slows to one tick every five
-minutes and fetches no candidates while it waits. The hold lasts until a read
-succeeds or the last reading is three hours old; after that, normal
-unhealthy counting and failover resume.
+ticks (`active-usage-unknown`) and fails over.
+
+Reads that fail with `http-429` are handled differently, as long as the
+account reports no 5-hour window. A 429 means the usage endpoint's per-token
+request budget, which Claude Code shares, is spent; it says nothing about the
+account's quota. In that case `auto` decides on a projection: the last good
+reading plus how far the account has probably moved since, at a burn rate
+cswap has measured. For each window it uses the largest of these that it has:
+
+- the account's own rate, from its readings since it last became the active
+  account, up to four hours back. Readings from while it sat idle as a
+  candidate do not count;
+- this machine's most recent measured rate on an account of the same plan
+  tier, if it was measured within two hours before the last good reading.
+  Right after a switch this is the previous account's rate, since the same
+  sessions carry their load across;
+- the `autoswitch.burnPercentile` percentile (default 90) of the rates this
+  machine measured over the last `autoswitch.burnHistoryHours` hours (default
+  4), once there are at least 6.
+
+With none of them, for example on a fresh install, there is no projection,
+and the account is counted unhealthy and failed over as usual.
+
+- While the projection is below the threshold, `auto` holds the account
+  (`active-rate-limited`). It slows to one tick every five minutes, or
+  sooner if the projection will reach the threshold before then. It still
+  polls at most one due candidate per tick, but does not refresh every
+  candidate until the projection comes within 15 points of the threshold.
+- Once the projection reaches the threshold, `auto` switches right away, as
+  it would for a measured reading over the threshold. If no account qualifies
+  for that (every other account is over the threshold too), it fails over as
+  usual after `autoswitch.unhealthyTicks` ticks.
+- A window that resets during the run of 429s is projected from zero at its
+  reset.
+- A last reading already at 100% is not projected. Within its first hour
+  `auto` switches as for an account at its limit; after that it fails over as
+  for any account whose usage cannot be read.
+- The projection also applies during the first hour, while the old reading is
+  still trusted: at 10 points an hour, an 85% reading 40 minutes old counts as
+  about 92%.
+
+The hold's event names the rate and where it came from, for example
+`projected 84% < 90% (13.5%/h on 7d, this machine's most recent rate)`.
+
+Rates are measured only while the account is the one the default login is
+using, and never across a stretch when it sat idle, so they record this
+machine's load. Another machine using the same accounts would distort them.
+In `cache/usage.json`, each account keeps a short history of good readings
+(at most one every five minutes, none older than four hours), and the file
+keeps a machine-wide burn log (one rate per account and window per 20
+minutes, kept for a day).
 
 Which accounts qualify as targets is governed by the threshold, hysteresis,
 cooldown, and quarantine rules; the order in which qualifying targets are
@@ -2437,6 +2480,8 @@ Every key, with its type, range, default, and meaning:
 | `autoswitch.strategy` | choice | `best`, `soonest-reset` | `best` | How auto-switch orders qualifying targets: `best` (most headroom) or `soonest-reset` (earliest weekly renewal). See below. |
 | `autoswitch.includeApiKeyAccounts` | bool | — | false | Allow rotating onto managed API-key accounts (billed per token). |
 | `autoswitch.unhealthyTicks` | int | 1–100 | 3 | Consecutive failed polls before an account is treated as unhealthy. |
+| `autoswitch.burnPercentile` | float (percent) | 50–100 | 90 | While usage reads are rate-limited, project with this percentile of the burn rates measured on this machine. See `cswap auto`. |
+| `autoswitch.burnHistoryHours` | float (hours) | 1–24 | 4 | Hours of measured burn rates that percentile is taken over. |
 | `autoswitch.model` | string | — | (none) | Also switch on these models' weekly limits (for example `Fable`, `Fable,Opus`, or `all`). |
 
 Reads are forgiving: a missing file, a bad type, or an out-of-range value
