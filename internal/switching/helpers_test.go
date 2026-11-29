@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"git.dpemmons.com/dpemmons/cswap/internal/keychain"
 	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 	"git.dpemmons.com/dpemmons/cswap/internal/testutil"
@@ -29,7 +30,10 @@ func newTestStore(t *testing.T, oauthClient oauth.Client) *store.Store {
 
 	resetSeams(t)
 
-	s, err := store.New(store.Options{Clock: clk, OAuth: oauthClient, Stderr: &bytes.Buffer{}})
+	// An in-memory Keychain keeps these tests off the developer's real login
+	// Keychain: $HOME is redirected to a TempDir, but the Keychain is per-user,
+	// not per-HOME (Python's conftest block_real_keychain fixture, spec 03§4).
+	s, err := store.New(store.Options{Clock: clk, OAuth: oauthClient, Keychain: keychain.NewFake(), Stderr: &bytes.Buffer{}})
 	if err != nil {
 		t.Fatalf("store.New: %v", err)
 	}

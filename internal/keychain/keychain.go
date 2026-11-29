@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/user"
 	"strings"
+	"testing"
 	"time"
 )
 
@@ -234,8 +235,19 @@ func (s Security) Delete(service, account string) error {
 		"security delete-generic-password failed (rc=%d): %s", res.rc, strings.TrimSpace(res.stderr))
 }
 
-// realExec runs the security binary for real.
+// realExec runs the security binary for real — except from a test binary.
+//
+// The login Keychain is per-user, not per-$HOME, so a test that forgets to
+// inject a Fake would read and write the developer's real items, and every
+// fresh `go test` binary is a new path the Keychain's ACLs have never seen, so
+// each access raises a "security wants to use your confidential information"
+// dialog. Refusing here, as an unusable Keychain, turns that forgotten Fake into
+// a file-mode fallback the test can see instead of a wall of dialogs on the
+// developer's screen. Tests of Security itself inject Exec and never reach this.
 func realExec(ctx context.Context, argv []string, stdin string) (execResult, error) {
+	if testing.Testing() {
+		return execResult{}, keychainErrorf("refusing to run %s from a test binary; inject keychain.NewFake()", argv[0])
+	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)

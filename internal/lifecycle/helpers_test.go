@@ -14,9 +14,37 @@ import (
 
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
 	"git.dpemmons.com/dpemmons/cswap/internal/credstore"
+	"git.dpemmons.com/dpemmons/cswap/internal/keychain"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 	"git.dpemmons.com/dpemmons/cswap/internal/testutil"
 )
+
+// currentTestKeychain is the in-memory Keychain the test's stores share. It is
+// package-level because the per-user Keychain IS shared between processes, and
+// locking_test.go's secondStore models a second cswap process over one $HOME:
+// giving it its own Fake would make two "processes" disagree about a backend
+// the real ones agree about. Package-level seam, so tests must not run parallel
+// (none in this package do).
+var currentTestKeychain *keychain.Fake
+
+// testKeychain returns the test's shared in-memory Keychain, creating it on the
+// first call and clearing it when the test ends.
+//
+// Injecting it is also what keeps this package's tests off the developer's real
+// login Keychain: $HOME is redirected to a TempDir, but the Keychain is
+// per-user, not per-HOME, so a default keychain.Security{} would fork
+// /usr/bin/security and land every seeded fixture credential in the same
+// "claude-swap" service cswap itself uses — prompting for ACL approval on each
+// read, because every `go test` run is a new binary at a new path. That is
+// Python's conftest block_real_keychain fixture (spec 03§4).
+func testKeychain(t *testing.T) *keychain.Fake {
+	t.Helper()
+	if currentTestKeychain == nil {
+		currentTestKeychain = keychain.NewFake()
+		t.Cleanup(func() { currentTestKeychain = nil })
+	}
+	return currentTestKeychain
+}
 
 // newStore builds a Store rooted at a fresh empty $HOME with a fixed clock and
 // its backup directories created, but WITHOUT a sequence.json (so
@@ -28,7 +56,7 @@ func newStore(t *testing.T) *store.Store {
 	testutil.Unsetenv(t, "CLAUDE_CONFIG_DIR")
 	testutil.Unsetenv(t, "XDG_DATA_HOME")
 	clk := testutil.FixedClock(t, "2026-07-17T09:00:00Z")
-	s, err := store.New(store.Options{Clock: clk, Stderr: &bytes.Buffer{}})
+	s, err := store.New(store.Options{Clock: clk, Keychain: testKeychain(t), Stderr: &bytes.Buffer{}})
 	if err != nil {
 		t.Fatalf("store.New: %v", err)
 	}

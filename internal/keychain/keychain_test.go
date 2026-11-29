@@ -3,6 +3,8 @@ package keychain
 import (
 	"context"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -243,4 +245,24 @@ func contains(ss []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// A test binary never execs the real security binary: the stand-in below
+// records whether it ran, and the call must come back as an unusable Keychain
+// without it having run.
+func TestRealExecRefusesFromTestBinary(t *testing.T) {
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	bin := filepath.Join(dir, "security")
+	script := "#!/bin/sh\ntouch '" + ran + "'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := Security{Path: bin}.Get("svc", "acct")
+	if _, statErr := os.Stat(ran); statErr == nil {
+		t.Fatalf("the security binary ran from a test binary")
+	}
+	if !IsUnusable(err) || !strings.Contains(err.Error(), "from a test binary") {
+		t.Fatalf("err = %v, want an unusable-Keychain refusal", err)
+	}
 }

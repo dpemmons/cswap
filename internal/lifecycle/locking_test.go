@@ -26,7 +26,8 @@ import (
 func secondStore(t *testing.T) *store.Store {
 	t.Helper()
 	clk := testutil.FixedClock(t, "2026-07-17T09:00:00Z")
-	s, err := store.New(store.Options{Clock: clk, Stderr: &bytes.Buffer{}})
+	// Same in-memory Keychain as newStore's: one per-user Keychain, two processes.
+	s, err := store.New(store.Options{Clock: clk, Keychain: testKeychain(t), Stderr: &bytes.Buffer{}})
 	if err != nil {
 		t.Fatalf("store.New (second view): %v", err)
 	}

@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/clock"
+	"git.dpemmons.com/dpemmons/cswap/internal/keychain"
 	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
 	"git.dpemmons.com/dpemmons/cswap/internal/sessprofile"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
@@ -37,7 +38,14 @@ func newStore(t *testing.T, clk clock.Clock, oc oauth.Client) *store.Store {
 	if clk == nil {
 		clk = testutil.FixedClock(t, fixedNow)
 	}
-	s, err := store.New(store.Options{Clock: clk, OAuth: oc, Stderr: &bytes.Buffer{}})
+	// Injecting keychain.NewFake() is what keeps this package's tests off the
+	// developer's real login Keychain: $HOME is redirected to a TempDir, but the
+	// Keychain is per-user, not per-HOME, so a default keychain.Security{} would
+	// fork /usr/bin/security and land every fixture account in the same
+	// "claude-swap" service cswap itself uses — prompting for ACL approval on
+	// each read, because every `go test` run is a new binary at a new path. This
+	// is Python's conftest block_real_keychain fixture (spec 03§4).
+	s, err := store.New(store.Options{Clock: clk, OAuth: oc, Keychain: keychain.NewFake(), Stderr: &bytes.Buffer{}})
 	if err != nil {
 		t.Fatalf("store.New: %v", err)
 	}

@@ -13,6 +13,7 @@ import (
 
 	"git.dpemmons.com/dpemmons/cswap/internal/autoswitch"
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
+	"git.dpemmons.com/dpemmons/cswap/internal/keychain"
 	"git.dpemmons.com/dpemmons/cswap/internal/lifecycle"
 	"git.dpemmons.com/dpemmons/cswap/internal/session"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
@@ -51,7 +52,9 @@ func newTestSwitcher(t *testing.T) *Switcher {
 	testutil.Unsetenv(t, "XDG_DATA_HOME")
 	testutil.Setenv(t, "NO_COLOR", "1")
 	clk := testutil.FixedClock(t, "2026-07-17T09:00:00Z")
-	sw, err := New(store.Options{Clock: clk, Stderr: &bytes.Buffer{}})
+	// An in-memory Keychain keeps these tests off the developer's real login
+	// Keychain, which is per-user rather than per-$HOME (spec 03§4).
+	sw, err := New(store.Options{Clock: clk, Keychain: keychain.NewFake(), Stderr: &bytes.Buffer{}})
 	if err != nil {
 		t.Fatalf("core.New: %v", err)
 	}
