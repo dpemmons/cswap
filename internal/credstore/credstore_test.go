@@ -7,7 +7,9 @@
 package credstore
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -827,4 +829,118 @@ func itoa(n int64) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// -- active credential under a custom CLAUDE_CONFIG_DIR (macOS) ----------------
+
+// With CLAUDE_CONFIG_DIR set, Claude Code keeps that dir's login under the
+// hashed service, so the live credential cswap reads and writes must be that
+// one, never the default login's.
+func TestActiveCredential_CustomConfigDirUsesHashedService_macOS(t *testing.T) {
+	testutil.Setenv(t, "HOME", t.TempDir())
+	dir := t.TempDir()
+	testutil.Setenv(t, "CLAUDE_CONFIG_DIR", dir)
+	kc := newFakeKC()
+	user := keychain.AccountName()
+	hashed := "Claude Code-credentials-" + sha8(dir)
+	kc.put("Claude Code-credentials", user, `{"claudeAiOauth":{"accessToken":"default-login"}}`)
+	kc.put(hashed, user, `{"claudeAiOauth":{"accessToken":"dir-login"}}`)
+	s := newStore(t, platform.MacOS, t.TempDir(), kc, nil)
+
+	val, _, err := s.ReadActive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(val, "dir-login") {
+		t.Fatalf("ReadActive = %q, want the config dir's login", val)
+	}
+
+	if err := s.WriteActive(`{"claudeAiOauth":{"accessToken":"written"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := kc.peek(hashed, user); !strings.Contains(v, "written") {
+		t.Errorf("hashed service = %q, want the written credential", v)
+	}
+	if v, _ := kc.peek("Claude Code-credentials", user); !strings.Contains(v, "default-login") {
+		t.Errorf("default service = %q, want it untouched", v)
+	}
+}
+
+// Without CLAUDE_CONFIG_DIR the default service is the live login.
+func TestActiveCredential_DefaultServiceWithoutConfigDir_macOS(t *testing.T) {
+	testutil.Setenv(t, "HOME", t.TempDir())
+	testutil.Unsetenv(t, "CLAUDE_CONFIG_DIR")
+	kc := newFakeKC()
+	kc.put("Claude Code-credentials", keychain.AccountName(), `{"claudeAiOauth":{"accessToken":"default-login"}}`)
+	s := newStore(t, platform.MacOS, t.TempDir(), kc, nil)
+	val, _, err := s.ReadActive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(val, "default-login") {
+		t.Fatalf("ReadActive = %q, want the default login", val)
+	}
+}
+
+// sha8 is the first 8 hex chars of SHA-256(s), written out independently of
+// sessprofile so the test pins Claude Code's naming, not cswap's copy of it.
+func sha8(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
+// Switching the live login to an API key clears the OAuth half; under a custom
+// CLAUDE_CONFIG_DIR that is the dir's hashed item, never the default login's.
+// The key itself lands in the dir's hashed managed-key item.
+func TestActiveCredential_CustomConfigDirAPIKeyWrite_macOS(t *testing.T) {
+	testutil.Setenv(t, "HOME", t.TempDir())
+	dir := t.TempDir()
+	testutil.Setenv(t, "CLAUDE_CONFIG_DIR", dir)
+	kc := newFakeKC()
+	user := keychain.AccountName()
+	hashedOAuth := "Claude Code-credentials-" + sha8(dir)
+	hashedKey := "Claude Code-" + sha8(dir)
+	kc.put("Claude Code-credentials", user, `{"claudeAiOauth":{"accessToken":"default-login"}}`)
+	kc.put("Claude Code", user, "sk-ant-api03-DEFAULTKEYDEFAULTKEYDEFAULT")
+	kc.put(hashedOAuth, user, `{"claudeAiOauth":{"accessToken":"dir-login"}}`)
+	s := newStore(t, platform.MacOS, t.TempDir(), kc, nil)
+
+	const key = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX"
+	if err := s.WriteActive(key); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := kc.peek(hashedOAuth, user); found {
+		t.Errorf("the dir's OAuth item survived an API-key write")
+	}
+	if v, _ := kc.peek(hashedKey, user); v != key {
+		t.Errorf("hashed managed-key item = %q, want the written key", v)
+	}
+	if v, _ := kc.peek("Claude Code-credentials", user); !strings.Contains(v, "default-login") {
+		t.Errorf("default OAuth item = %q, want it untouched", v)
+	}
+	if v, _ := kc.peek("Claude Code", user); !strings.Contains(v, "DEFAULTKEY") {
+		t.Errorf("default managed-key item = %q, want it untouched", v)
+	}
+}
+
+// Under a custom CLAUDE_CONFIG_DIR the default login's managed key is not the
+// dir's live credential, and an OAuth write does not delete it.
+func TestActiveCredential_CustomConfigDirIgnoresDefaultKey_macOS(t *testing.T) {
+	testutil.Setenv(t, "HOME", t.TempDir())
+	dir := t.TempDir()
+	testutil.Setenv(t, "CLAUDE_CONFIG_DIR", dir)
+	kc := newFakeKC()
+	user := keychain.AccountName()
+	kc.put("Claude Code", user, "sk-ant-api03-DEFAULTKEYDEFAULTKEYDEFAULT")
+	s := newStore(t, platform.MacOS, t.TempDir(), kc, nil)
+
+	if val, _, err := s.ReadActive(); err != nil || strings.Contains(val, "DEFAULTKEY") {
+		t.Fatalf("ReadActive = %q, %v; the default login's key is not this dir's credential", val, err)
+	}
+	if err := s.WriteActive(`{"claudeAiOauth":{"accessToken":"dir-login"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := kc.peek("Claude Code", user); !strings.Contains(v, "DEFAULTKEY") {
+		t.Errorf("default managed-key item = %q after an OAuth write for the dir, want it untouched", v)
+	}
 }

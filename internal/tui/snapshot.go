@@ -21,6 +21,10 @@ import (
 // design — do not extend without changing both here and core (A13).
 type Facade interface {
 	AccountsSnapshot(fetch map[string]bool) *reporting.AccountsSnapshot
+	// AccountsSnapshotForced fetches the accounts in force whatever their poll
+	// plan, serve TTL or backoff, collects the rest under fetch exactly as
+	// AccountsSnapshot would, then snapshots (DESIGN A27: the refresh keys).
+	AccountsSnapshotForced(fetch, force map[string]bool) *reporting.AccountsSnapshot
 	SwitchTo(id string, jsonOut bool) (map[string]any, error)
 	Switch(strategy *string, jsonOut bool, models []string, modelSrc *string) (map[string]any, error)
 	SetAccountDisabled(id string, disabled bool) error
@@ -33,21 +37,25 @@ type Facade interface {
 }
 
 // snapshotSource takes one coherent snapshot per call; the store paces the
-// network (09§6.1). full is accepted for API stability but is no faster than a
-// normal pass — the store's serve-TTL/poll-plan caps every pass identically.
-// store_only reads the store with no network eligibility (fetch=set()); a plain
-// pass makes every stale account eligible (fetch=None).
+// network (09§6.1) except for accounts the user asked to refresh. store_only
+// reads the store with no network eligibility (fetch=set()); a plain pass makes
+// every stale account eligible (fetch=None).
 type snapshotSource struct {
 	facade Facade
 }
 
-// take runs one blocking snapshot pass. full does not change the fetch set
-// (09§6.1, test_every_pass_is_store_governed): store_only → an empty (non-nil)
-// fetch set; otherwise nil (every stale account eligible).
-func (s snapshotSource) take(full, storeOnly bool) *reporting.AccountsSnapshot {
+// take runs one blocking snapshot pass. store_only → an empty (non-nil) fetch
+// set; else nil (every stale account eligible). force names the accounts a
+// refresh key asked for (DESIGN A27): they are fetched whatever the store's
+// pacing says, even in store-only mode, because the user asked for exactly
+// that; every other account still follows the fetch set.
+func (s snapshotSource) take(force map[string]bool, storeOnly bool) *reporting.AccountsSnapshot {
 	var fetch map[string]bool
 	if storeOnly {
 		fetch = map[string]bool{}
+	}
+	if len(force) > 0 {
+		return s.facade.AccountsSnapshotForced(fetch, force)
 	}
 	return s.facade.AccountsSnapshot(fetch)
 }

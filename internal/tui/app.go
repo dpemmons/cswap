@@ -77,7 +77,7 @@ type Model struct {
 	snapshot         *reporting.AccountsSnapshot
 	busy             bool
 	refreshing       bool
-	fullNext         bool
+	forceNext        map[string]bool // accounts a refresh key queued (DESIGN A27)
 	storeOnly        bool
 	lastRefreshError string
 	thresholdPct     *float64
@@ -358,29 +358,41 @@ func pollTickCmd() tea.Cmd {
 }
 
 // tickRefresh is the _tick body: start a refresh pass unless one is in flight
-// (09§2.3). full is the queued full-flag, consumed here.
+// (09§2.3). The queued force set is consumed here; a set queued while a pass
+// is in flight waits for that pass to land (applySnapshot re-ticks for it).
 func (m *Model) tickRefresh() tea.Cmd {
 	if m.refreshing {
 		return nil
 	}
 	m.refreshing = true
-	full := m.fullNext
-	m.fullNext = false
-	return m.refreshCmd(full, m.storeOnly)
+	force := m.forceNext
+	m.forceNext = nil
+	return m.refreshCmd(force, m.storeOnly)
 }
 
 // refreshCmd runs one blocking snapshot pass off the Update goroutine.
-func (m *Model) refreshCmd(full, storeOnly bool) tea.Cmd {
+func (m *Model) refreshCmd(force map[string]bool, storeOnly bool) tea.Cmd {
 	src := m.source
 	return func() tea.Msg {
-		return refreshDoneMsg{snap: src.take(full, storeOnly)}
+		return refreshDoneMsg{snap: src.take(force, storeOnly)}
 	}
 }
 
-// requestRefresh arms a full pass (if full) then triggers a tick (09§2.3).
-func (m *Model) requestRefresh(full bool) tea.Cmd {
-	if full {
-		m.fullNext = true
+// requestRefresh triggers a plain, store-paced pass (09§2.3). A refresh that
+// must reach the network whatever the pacing goes through requestForced.
+func (m *Model) requestRefresh() tea.Cmd {
+	return m.tickRefresh()
+}
+
+// requestForced queues accounts to be fetched whatever the store's pacing says
+// (DESIGN A27) and triggers a pass; a pass already in flight picks them up when
+// it lands.
+func (m *Model) requestForced(nums []string) tea.Cmd {
+	if m.forceNext == nil {
+		m.forceNext = map[string]bool{}
+	}
+	for _, n := range nums {
+		m.forceNext[n] = true
 	}
 	return m.tickRefresh()
 }
@@ -389,7 +401,7 @@ func (m *Model) requestRefresh(full bool) tea.Cmd {
 // refreshes immediately (09§2.3, used by the Auto screen).
 func (m *Model) setStoreOnly(value bool) tea.Cmd {
 	m.storeOnly = value
-	return m.requestRefresh(false)
+	return m.requestRefresh()
 }
 
 // applySnapshot lands a completed pass and fans it out to observers (09§2.3
@@ -399,6 +411,10 @@ func (m *Model) applySnapshot(snap *reporting.AccountsSnapshot) tea.Cmd {
 	m.lastRefreshError = ""
 	m.snapshot = snap
 	var cmds []tea.Cmd
+	if len(m.forceNext) > 0 {
+		// A refresh key pressed while this pass was in flight.
+		cmds = append(cmds, m.tickRefresh())
+	}
 	for _, s := range m.stack {
 		if obs, ok := s.(snapshotObserver); ok {
 			if c := obs.onSnapshot(m); c != nil {
@@ -426,7 +442,7 @@ func (m *Model) startAction(label string, fn func() (map[string]any, error), sho
 // actionDone is the exact _action_done dispatch order (09§2.6, load-bearing).
 func (m *Model) actionDone(msg actionDoneMsg) tea.Cmd {
 	m.busy = false
-	cmds := []tea.Cmd{m.requestRefresh(false)}
+	cmds := []tea.Cmd{m.requestRefresh()}
 
 	if !msg.result.OK {
 		m.pushScreen(&outputModal{title: msg.label + " — failed", output: msg.result.Message})
@@ -646,10 +662,31 @@ func (m *Model) slotOccupant(slot *int) string {
 
 // -- navigation (09§2.8) -----------------------------------------------------
 
-// refreshFull is action_refresh_full: a full (fetch=None) pass + a toast. Not a
-// bypass of the store's pacing (09§2.8).
-func (m *Model) refreshFull() tea.Cmd {
-	return tea.Batch(m.requestRefresh(true), m.notify("Refreshing usage…", "", ""))
+// refreshAll fetches every account's usage now, whatever the store's pacing
+// says (DESIGN A27, replacing 09§2.8's action_refresh_full, which was paced
+// like any other pass and so could not refresh a parked account). Accounts
+// with nothing to fetch with — a dead token, no credentials — keep their
+// sentinel.
+func (m *Model) refreshAll() tea.Cmd {
+	accounts := m.accounts()
+	if len(accounts) == 0 {
+		return m.requestRefresh()
+	}
+	nums := make([]string, 0, len(accounts))
+	for _, acc := range accounts {
+		nums = append(nums, acc.Number)
+	}
+	return tea.Batch(m.requestForced(nums), m.notify("Refreshing usage for all accounts…", "", ""))
+}
+
+// refreshAccount fetches one account's usage now (DESIGN A27).
+func (m *Model) refreshAccount(number string) tea.Cmd {
+	acc := m.accountByNumber(number)
+	if acc == nil {
+		return m.vanishedToast(number)
+	}
+	return tea.Batch(m.requestForced([]string{number}),
+		m.notify("Refreshing usage for "+accountName(*acc)+"…", "", ""))
 }
 
 // openAuto pushes the Auto screen unless it is already the top (09§2.8).

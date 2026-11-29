@@ -18,7 +18,35 @@ import (
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
 	"git.dpemmons.com/dpemmons/cswap/internal/keychain"
 	"git.dpemmons.com/dpemmons/cswap/internal/paths"
+	"git.dpemmons.com/dpemmons/cswap/internal/sessprofile"
 )
+
+// activeOAuthService is the Keychain service holding the live login Claude Code
+// would use under this process's environment. With CLAUDE_CONFIG_DIR set, Claude
+// Code keeps that config dir's OAuth credential under a service suffixed with a
+// hash of the env value, not under the default service, while the identity
+// (.claude.json) lives inside the dir. Reading the default service here would
+// pair the dir's identity with whatever account is logged in by default — which
+// is how `CLAUDE_CONFIG_DIR=<dir> cswap add` once stored one account's token
+// under ten other accounts' names. A cswap session pin never reaches this: the
+// CLI unsets a session-profile CLAUDE_CONFIG_DIR before any command runs.
+func activeOAuthService() string {
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		return sessprofile.KeychainServiceName(dir)
+	}
+	return claudeCodeKeychainService
+}
+
+// activeManagedService is activeOAuthService's twin for the managed API key:
+// under a custom CLAUDE_CONFIG_DIR Claude Code keeps that dir's key under the
+// hashed service, so reading, writing or clearing the default one would pair
+// the dir's identity with, or delete, the default login's key.
+func activeManagedService() string {
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		return sessprofile.ManagedKeychainServiceName(dir)
+	}
+	return managedKeychainService
+}
 
 // ReadActive reads Claude Code's active credential, classifying the outcome
 // (spec 03§5.4). It tries the OAuth credential fully first (Keychain then the
@@ -67,7 +95,7 @@ func (s *FileKeychainStore) ReadActive() (string, bool, error) {
 func (s *FileKeychainStore) readActiveOAuthKeychain() (string, bool) {
 	var lastErr error
 	for attempt := 0; attempt < activeReadAttempts; attempt++ {
-		v, _, err := s.kcGet(claudeCodeKeychainService, keychain.AccountName())
+		v, _, err := s.kcGet(activeOAuthService(), keychain.AccountName())
 		if err == nil {
 			return v, false
 		}
@@ -84,7 +112,7 @@ func (s *FileKeychainStore) readActiveOAuthKeychain() (string, bool) {
 // macOS Keychain "Claude Code" first, then ~/.claude.json primaryApiKey.
 func (s *FileKeychainStore) readManagedKey() string {
 	if s.useKeychain() {
-		v, _, err := s.kcGet(managedKeychainService, keychain.AccountName())
+		v, _, err := s.kcGet(activeManagedService(), keychain.AccountName())
 		if err != nil {
 			s.log.Warningf("Managed-key Keychain read failed: %v", err)
 		} else if v != "" {
@@ -132,7 +160,7 @@ func (s *FileKeychainStore) WriteActive(creds string) error {
 // mode.
 func (s *FileKeychainStore) writeOAuthCredentials(creds string) error {
 	if s.useKeychain() {
-		err := s.kcSet(claudeCodeKeychainService, keychain.AccountName(), creds)
+		err := s.kcSet(activeOAuthService(), keychain.AccountName(), creds)
 		if err == nil {
 			s.refreshStaleCredentialsFile(creds)
 			s.setBackend("keychain")
@@ -172,7 +200,7 @@ func (s *FileKeychainStore) refreshStaleCredentialsFile(creds string) {
 func (s *FileKeychainStore) writeManagedCredentials(apiKey string) error {
 	wroteToKeychain := false
 	if s.useKeychain() {
-		err := s.kcSet(managedKeychainService, keychain.AccountName(), apiKey)
+		err := s.kcSet(activeManagedService(), keychain.AccountName(), apiKey)
 		if err == nil {
 			wroteToKeychain = true
 		} else if !keychain.IsUnusable(err) {
@@ -239,7 +267,7 @@ func (s *FileKeychainStore) writeManagedCredentials(apiKey string) error {
 // customApiKeyResponses.approved intact. A no-op when no key is present.
 func (s *FileKeychainStore) clearManagedKey() {
 	if s.macOS() {
-		_ = s.kc.Delete(managedKeychainService, keychain.AccountName())
+		_ = s.kc.Delete(activeManagedService(), keychain.AccountName())
 	}
 	cfg := s.readGlobalConfig()
 	if cfg != nil {
@@ -270,5 +298,5 @@ func (s *FileKeychainStore) deleteActiveKeychainEntry() {
 	if !s.macOS() {
 		return
 	}
-	_ = s.kc.Delete(claudeCodeKeychainService, keychain.AccountName())
+	_ = s.kc.Delete(activeOAuthService(), keychain.AccountName())
 }

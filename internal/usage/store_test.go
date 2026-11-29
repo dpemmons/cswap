@@ -371,6 +371,49 @@ func TestClearDeadToken(t *testing.T) {
 	}
 }
 
+// A replaced credential makes the slot due at once: the parked poll plan goes,
+// so the next on-demand pass fetches it instead of serving the old numbers
+// until the old reading's reset. The reading itself and the 429 history stay,
+// because the A26 rate-limit hold needs them when the live account is re-added.
+func TestClearDeadTokenMakesSlotDueAndKeepsReading(t *testing.T) {
+	ids := map[string]Identity{"1": {Email: "a@x.com", OrgUUID: "org-1"}}
+	s, dir := storeAt(t, 1000)
+	full := map[string]any{"seven_day": map[string]any{"pct": 100.0, "resets_at": "2026-12-02T07:00:00Z"}}
+	if err := s.Record(map[string]FetchRecord{"1": {Usage: full}}, ids); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Record(map[string]FetchRecord{"1": {Error: "http-429"}}, ids); err != nil {
+		t.Fatal(err)
+	}
+	parked := 1000.0 + 5*86400
+	interval := 300.0
+	if err := s.SetPollPlan(map[string]PollPlan{"1": {NextPollAt: &parked, IntervalS: &interval}}, ids); err != nil {
+		t.Fatal(err)
+	}
+	later := fakeAt(1000 + ServeTTLS + 1)
+	if won, _ := NewStore(dir, later).Reserve([]string{"1"}, ids, true); len(won) != 0 {
+		t.Fatalf("precondition: a parked slot must not be won, got %v", won)
+	}
+
+	if err := s.ClearDeadToken([]string{"1"}, ids); err != nil {
+		t.Fatal(err)
+	}
+	e := s.Entries(ids)["1"]
+	if e.NextPollAt != nil || e.PollIntervalS != nil || e.BackoffUntil != nil {
+		t.Errorf("replaced credential kept its plan or backoff: %+v", e)
+	}
+	if e.LastGood == nil || e.FetchedAt == nil || e.Last429At == nil {
+		t.Errorf("replaced credential lost the reading or 429 history the rate-limit hold needs: %+v", e)
+	}
+	won, err := NewStore(dir, later).Reserve([]string{"1"}, ids, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(won) != 1 {
+		t.Errorf("the slot must be fetched on the next on-demand pass, won %v", won)
+	}
+}
+
 // TestWriteRoundTrip proves a Go-written file re-reads identically and stays
 // schema-v2 (DESIGN A1 round-trip fidelity).
 func TestWriteRoundTrip(t *testing.T) {
@@ -397,5 +440,62 @@ func TestWriteRoundTrip(t *testing.T) {
 	e := s.Entries(ids)["1"]
 	if e.LastGood["scoped"] == nil {
 		t.Errorf("round-trip lost scoped: %v", e.LastGood)
+	}
+}
+
+// A forced reserve wins a slot the plan, the serve TTL and the backoff would
+// all refuse, but never a dead token or a slot whose fetch is in flight.
+func TestReserveForced(t *testing.T) {
+	ids := map[string]Identity{"1": {Email: "a@x.com"}}
+	cases := []struct {
+		name string
+		row  string
+		want bool
+	}{
+		{"fresh and parked", `"fetchedAt":999,"nextPollAt":999999,"lastGood":{}`, true},
+		{"in backoff", `"fetchedAt":500,"backoffUntil":5000,"consecutiveFailures":3,"lastError":"http-429"`, true},
+		{"dead token", `"authDeadStrikes":1`, false},
+		{"claimed", `"lastAttemptAt":995,"claimedAt":995`, false},
+		// A fetch that landed 5s ago (Record released its claim) is no reason
+		// to refuse: that is the failed fetch the user is trying to redo.
+		{"finished attempt", `"fetchedAt":500,"lastAttemptAt":995,"consecutiveFailures":1,"lastError":"http-500","backoffUntil":1025`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, dir := storeAt(t, 1000)
+			writeUsageFile(t, dir, `{"schemaVersion":2,"accounts":{"1":{"email":"a@x.com","organizationUuid":"",`+tc.row+`}}}`)
+			s := NewStore(dir, fakeAt(1000))
+			// Every row here is one the ordinary reserve refuses, so a forced
+			// win is the forcing and nothing else.
+			if won, _ := s.Reserve([]string{"1"}, ids, true); len(won) != 0 {
+				t.Fatalf("precondition: the ordinary reserve must refuse this row, won %v", won)
+			}
+			won, err := s.ReserveForced([]string{"1"}, ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(won) == 1; got != tc.want {
+				t.Errorf("forced reserve won=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Record releases the claim a reserve took, so a refresh right after a fetch
+// lands is honored.
+func TestRecordReleasesClaim(t *testing.T) {
+	ids := map[string]Identity{"1": {Email: "a@x.com"}}
+	s, _ := storeAt(t, 1000)
+	if won, _ := s.Reserve([]string{"1"}, ids, false); len(won) != 1 {
+		t.Fatalf("precondition: a fresh slot must be won, got %v", won)
+	}
+	if won, _ := s.ReserveForced([]string{"1"}, ids); len(won) != 0 {
+		t.Fatalf("precondition: an in-flight claim must refuse a forced reserve, won %v", won)
+	}
+	if err := s.Record(map[string]FetchRecord{"1": {Error: "http-429"}}, ids); err != nil {
+		t.Fatal(err)
+	}
+	if won, _ := s.ReserveForced([]string{"1"}, ids); len(won) != 1 {
+		t.Errorf("a forced reserve right after the fetch landed was refused")
 	}
 }

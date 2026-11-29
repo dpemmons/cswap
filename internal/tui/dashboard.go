@@ -47,6 +47,10 @@ type menuFrame struct {
 	title   string
 	entries []menuEntry
 	build   func(*Model) []menuEntry
+	// keepUsage keeps the monitor's per-account usage rows under a frame that
+	// lists accounts, which otherwise hides them: the refresh submenu exists to
+	// change those numbers, so hiding them would hide its result.
+	keepUsage bool
 }
 
 var backEntry = menuEntry{label: "← back", actionID: "back"}
@@ -69,6 +73,7 @@ func (d *dashboardScreen) rootEntries() []menuEntry {
 		{label: "Switch account…", actionID: "switch"},
 		{label: "Watch accounts", actionID: "watch"},
 		{label: "Auto-switch view", actionID: "auto"},
+		{label: "Refresh usage…", actionID: "refresh-menu"},
 		{label: "Add account…", actionID: "add-menu"},
 		{label: "Disable / enable account…", actionID: "disable-menu"},
 		{label: "Remove account…", actionID: "remove-menu"},
@@ -119,6 +124,22 @@ func (d *dashboardScreen) removeEntries(m *Model) []menuEntry {
 		entries = append(entries, menuEntry{
 			label:    fmt.Sprintf("%s  %s  [%s]", acc.Number, accountName(acc), acc.DisplayTag()),
 			actionID: "remove:" + acc.Number,
+			notes:    stateNotes(acc),
+		})
+	}
+	return append(entries, backEntry)
+}
+
+// refreshEntries is the Refresh submenu (DESIGN A27): every account at once, then
+// one row per account, keyed off the live snapshot on every rebuild like the
+// other per-account frames. Each row is a fetch made now, whatever the store's
+// pacing says.
+func (d *dashboardScreen) refreshEntries(m *Model) []menuEntry {
+	entries := []menuEntry{{label: "All accounts", actionID: "refresh-all"}}
+	for _, acc := range m.accounts() {
+		entries = append(entries, menuEntry{
+			label:    fmt.Sprintf("%s  %s  [%s]", acc.Number, accountName(acc), acc.DisplayTag()),
+			actionID: "refresh:" + acc.Number,
 			notes:    stateNotes(acc),
 		})
 	}
@@ -265,8 +286,8 @@ func (d *dashboardScreen) update(m *Model, msg tea.Msg) tea.Cmd {
 		return m.quit()
 	case "g":
 		return m.openAuto()
-	case "f":
-		return m.refreshFull()
+	case "r", "f": // f: the key this action had while it was hidden
+		return m.refreshAll()
 	case "j", "down":
 		if d.index < len(d.currentEntries())-1 {
 			d.index++
@@ -305,6 +326,16 @@ func (d *dashboardScreen) dispatch(m *Model, actionID string) tea.Cmd {
 			return m.vanishedToast(number)
 		}
 		return m.confirmRemove(*acc)
+	case actionID == "refresh-menu":
+		d.pushLiveMenu(m, "refresh usage", d.refreshEntries)
+		d.topFrame().keepUsage = true
+		return nil
+	case actionID == "refresh-all":
+		d.popMenu()
+		return m.refreshAll()
+	case strings.HasPrefix(actionID, "refresh:"):
+		// Stays in the submenu, so several accounts can be refreshed in turn.
+		return m.refreshAccount(strings.TrimPrefix(actionID, "refresh:"))
 	case actionID == "disable-menu":
 		d.pushLiveMenu(m, "disable / enable", d.disableEntries)
 		return nil
@@ -338,12 +369,13 @@ func (d *dashboardScreen) dispatch(m *Model, actionID string) tea.Cmd {
 	return nil
 }
 
-// footerBindings are the dashboard's footer-visible bindings (09§3.1): s/w/q
-// show; back/g/f/j/k are hidden.
+// footerBindings are the dashboard's footer-visible bindings (09§3.1, plus r
+// per DESIGN A27): s/w/r/q show; back/g/j/k and the f alias are hidden.
 func (d *dashboardScreen) footerBindings(m *Model) []footerBinding {
 	return []footerBinding{
 		{"s", "Switch accounts"},
 		{"w", "Watch"},
+		{"r", "Refresh all"},
 		{"q", "Quit"},
 	}
 }
@@ -379,7 +411,8 @@ func (d *dashboardScreen) view(m *Model) string {
 	// drops its per-account rows and shows the active account's card alone: the
 	// screen states where you are once and what you can pick once, instead of the
 	// same roster twice in two different vocabularies (issue #1).
-	showMinis := d.topFrame().build == nil
+	// The refresh submenu is the exception (keepUsage): its result is those rows.
+	showMinis := d.topFrame().build == nil || d.topFrame().keepUsage
 	panelLines := strings.Split(monitorPanelText(m.snapshot, inner, showMinis, m.thresholdPct, now, true).render(), "\n")
 
 	avail := m.contentHeight()
@@ -608,6 +641,15 @@ func (a *accountListScreen) baseIndexAfterBuild(snap *reporting.AccountsSnapshot
 	return &prev
 }
 
+// refreshHighlighted fetches the cursor account's usage now (DESIGN A27); with
+// no cursor it does nothing.
+func (a *accountListScreen) refreshHighlighted(m *Model) tea.Cmd {
+	if a.index == nil || m.snapshot == nil || *a.index >= len(m.snapshot.Accounts) {
+		return nil
+	}
+	return m.refreshAccount(m.snapshot.Accounts[*a.index].Number)
+}
+
 func (a *accountListScreen) cursorDown(m *Model) {
 	if m.snapshot == nil || len(m.snapshot.Accounts) == 0 {
 		return
@@ -714,6 +756,8 @@ func (s *switchScreen) update(m *Model, msg tea.Msg) tea.Cmd {
 		return s.selectHighlighted(m)
 	case "b":
 		return m.switchBest()
+	case "r":
+		return s.refreshHighlighted(m)
 	case "esc", "q", "s":
 		return m.popScreen()
 	case "j", "down":
@@ -736,12 +780,14 @@ func (s *switchScreen) selectHighlighted(m *Model) tea.Cmd {
 	return tea.Batch(cmd, pop)
 }
 
-// footerBindings are the Switch screen's footer-visible bindings (09§3.6): the
-// priority Enter shows as "Switch", b as "Best pick", and back; j/k are hidden.
+// footerBindings are the Switch screen's footer-visible bindings (09§3.6, plus
+// r per DESIGN A27): the priority Enter shows as "Switch", b as "Best pick", r
+// refreshes the highlighted account, and back; j/k are hidden.
 func (s *switchScreen) footerBindings(m *Model) []footerBinding {
 	return []footerBinding{
 		{"enter", "Switch"},
 		{"b", "Best pick"},
+		{"r", "Refresh this"},
 		{"esc", "Back"},
 	}
 }
@@ -752,7 +798,7 @@ func (s *switchScreen) view(m *Model) string { return s.renderList(m) }
 
 const (
 	watchTitle       = "watching all accounts"
-	watchSelectTitle = "switch to which account? · enter confirm · esc cancel"
+	watchSelectTitle = "switch to which account? · enter confirm · r refresh · esc cancel"
 )
 
 type watchScreen struct {
@@ -791,8 +837,11 @@ func (w *watchScreen) update(m *Model, msg tea.Msg) tea.Cmd {
 		if w.selecting {
 			return w.selectHighlighted(m)
 		}
-	case "f":
-		return m.refreshFull()
+	case "r", "f": // f: the key refresh-all had while it was hidden
+		if w.selecting && key.String() == "r" {
+			return w.refreshHighlighted(m)
+		}
+		return m.refreshAll()
 	case "esc", "q":
 		return w.back(m)
 	case "down", "j":
@@ -856,13 +905,17 @@ func (w *watchScreen) navUp(m *Model) {
 	}
 }
 
-// footerBindings are the Watch screen's footer-visible bindings (09§3.7): s
-// ("Switch") always shows and back shows; the priority Enter ("Confirm") is
-// gated by check_action and appears only while selecting; f/nav are hidden.
+// footerBindings are the Watch screen's footer-visible bindings (09§3.7, plus r
+// per DESIGN A27): s ("Switch") always shows and back shows; the priority Enter
+// ("Confirm") is gated by check_action and appears only while selecting; r
+// refreshes every account while monitoring and the highlighted one while
+// selecting; nav and the f alias are hidden.
 func (w *watchScreen) footerBindings(m *Model) []footerBinding {
 	bindings := []footerBinding{{"s", "Switch"}}
 	if w.selecting {
-		bindings = append(bindings, footerBinding{"enter", "Confirm"})
+		bindings = append(bindings, footerBinding{"enter", "Confirm"}, footerBinding{"r", "Refresh this"})
+	} else {
+		bindings = append(bindings, footerBinding{"r", "Refresh all"})
 	}
 	return append(bindings, footerBinding{"esc", "Back"})
 }

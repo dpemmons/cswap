@@ -182,6 +182,7 @@ func (s *Store) Claim(nums []string, ids map[string]Identity) error {
 	now := s.now()
 	return s.mutate(ids, nums, func(_ string, row map[string]any) {
 		row["lastAttemptAt"] = now
+		row["claimedAt"] = now
 	})
 }
 
@@ -191,6 +192,25 @@ func (s *Store) Claim(nums []string, ids map[string]Identity) error {
 // respectPlans=true is the on-demand rule (stale AND (poll-due OR no plan));
 // respectPlans=false is the auto engine's (poll-due OR stale).
 func (s *Store) Reserve(nums []string, ids map[string]Identity, respectPlans bool) ([]string, error) {
+	return s.reserve(nums, ids, func(row map[string]any, now float64) bool {
+		return rowEligible(row, now, respectPlans)
+	})
+}
+
+// ReserveForced is Reserve for a fetch the user asked for by name: it ignores
+// the poll plan, the serve TTL and the failure backoff, all of which exist to
+// pace unattended polling, and keeps only the two refusals that still hold — a
+// dead refresh token, which cannot fetch at all, and a live claim (claimedAt
+// within ClaimTTLS), whose fetch is still in flight. lastAttemptAt cannot serve
+// here: Record stamps it when a fetch lands too, so it would refuse a refresh
+// for ten seconds after every fetch, including one that just failed. A claim
+// from a cswap that predates claimedAt is invisible to this check, so a forced
+// fetch can duplicate one of its in-flight fetches; that costs one request.
+func (s *Store) ReserveForced(nums []string, ids map[string]Identity) ([]string, error) {
+	return s.reserve(nums, ids, rowEligibleForced)
+}
+
+func (s *Store) reserve(nums []string, ids map[string]Identity, eligible func(row map[string]any, now float64) bool) ([]string, error) {
 	if len(nums) == 0 {
 		return nil, nil
 	}
@@ -205,10 +225,11 @@ func (s *Store) Reserve(nums []string, ids map[string]Identity, respectPlans boo
 			if !matches(rows[num], id) {
 				row = freshRow(id)
 				rows[num] = row
-			} else if !rowEligible(row, now, respectPlans) {
+			} else if !eligible(row, now) {
 				continue
 			}
 			row["lastAttemptAt"] = now
+			row["claimedAt"] = now
 			won = append(won, num)
 		}
 		if len(won) > 0 {
@@ -243,6 +264,7 @@ func (s *Store) Record(outcomes map[string]FetchRecord, ids map[string]Identity)
 	return s.mutate(ids, nums, func(num string, row map[string]any) {
 		rec := effective[num]
 		row["lastAttemptAt"] = now
+		delete(row, "claimedAt") // the fetch landed: release the claim
 		if rec.Error == "" {
 			row["lastGood"] = rec.Usage
 			row["fetchedAt"] = now
@@ -284,8 +306,17 @@ func (s *Store) SetPollPlan(plans map[string]PollPlan, ids map[string]Identity) 
 	})
 }
 
-// ClearDeadToken lifts the dead-token quarantine for slots whose credential was
-// refreshed: it resets the strike count and the failure/backoff state (04§2.5).
+// ClearDeadToken resets slots whose credential was just replaced (an add, an
+// add-token, an import): it lifts the dead-token quarantine and the failure
+// state (04§2.5), and it also drops the poll plan, the backoff and any claim,
+// so the slot is due at once. Without that, a reading parked at 100% until a
+// reset days away keeps the slot from being polled with its new credential.
+//
+// The last good reading, its fetchedAt and the 429 history stay. Refresh-in-
+// place re-adds the live account, and the A26 rate-limit hold needs that
+// reading to keep a 429-starved account instead of failing over blind. The
+// next pass replaces it anyway: with no plan, a stale reading is eligible on
+// demand and nominated by the engine.
 // No-op for empty nums.
 func (s *Store) ClearDeadToken(nums []string, ids map[string]Identity) error {
 	if len(nums) == 0 {
@@ -295,7 +326,9 @@ func (s *Store) ClearDeadToken(nums []string, ids map[string]Identity) error {
 		row["authDeadStrikes"] = 0
 		row["consecutiveFailures"] = 0
 		row["lastError"] = nil
-		row["backoffUntil"] = nil
+		for _, key := range []string{"backoffUntil", "nextPollAt", "pollIntervalS", "lastAttemptAt", "claimedAt"} {
+			delete(row, key)
+		}
 	})
 }
 
@@ -319,6 +352,17 @@ func rowEligible(row map[string]any, now float64, respectPlans bool) bool {
 		return stale && (pollDue || nextPollAt == nil)
 	}
 	return pollDue || stale
+}
+
+// rowEligibleForced is ReserveForced's rule: not token-dead and no live claim.
+func rowEligibleForced(row map[string]any, now float64) bool {
+	if intOf(row["authDeadStrikes"]) >= AuthDeadStrikes {
+		return false
+	}
+	if ca := numPtr(row["claimedAt"]); ca != nil && (now-*ca) < ClaimTTLS {
+		return false
+	}
+	return true
 }
 
 // failureBackoffS computes the failure backoff seconds (04§2.6). With no

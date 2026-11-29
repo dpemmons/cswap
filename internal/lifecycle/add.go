@@ -146,6 +146,13 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		if err := rejectLiveAPIKeyCapture(creds); err != nil {
 			return err
 		}
+		skipSlot := ""
+		if displaceSlot != nil {
+			skipSlot = displaceSlot.num
+		}
+		if err := rejectTokenHeldElsewhere(s, data, creds, email, orgUUID, skipSlot); err != nil {
+			return err
+		}
 		configText, err := readLiveConfigText()
 		if err != nil {
 			return err
@@ -363,6 +370,9 @@ func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, ema
 		return err
 	}
 	if err := rejectLiveAPIKeyCapture(creds); err != nil {
+		return err
+	}
+	if err := rejectTokenHeldElsewhere(s, data, creds, email, orgUUID, ""); err != nil {
 		return err
 	}
 	configText, err := readLiveConfigText()

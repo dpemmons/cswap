@@ -224,7 +224,7 @@ func (a *autoScreen) onEngineMsg(m *Model, msg tea.Msg) tea.Cmd {
 		a.appendEvent(e.ev)
 		cmds := []tea.Cmd{drainCmd(a.events)}
 		if e.ev.Kind() == "switch" {
-			cmds = append(cmds, m.requestRefresh(false))
+			cmds = append(cmds, m.requestRefresh())
 		}
 		return tea.Batch(cmds...)
 	case engineStoppedMsg:

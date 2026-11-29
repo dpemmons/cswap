@@ -5,6 +5,7 @@
 package tui
 
 import (
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -47,6 +48,9 @@ type fakeFacade struct {
 
 	setPollCalls   []pollCall
 	clearPollCalls int
+
+	forcedCalls      [][]string // sorted account numbers per AccountsSnapshotForced
+	forcedFetchCalls []map[string]bool
 }
 
 type disableCall struct {
@@ -64,6 +68,17 @@ type pollCall struct {
 }
 
 var _ Facade = (*fakeFacade)(nil)
+
+func (f *fakeFacade) AccountsSnapshotForced(fetch, force map[string]bool) *reporting.AccountsSnapshot {
+	f.forcedFetchCalls = append(f.forcedFetchCalls, fetch)
+	keys := make([]string, 0, len(force))
+	for k := range force {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	f.forcedCalls = append(f.forcedCalls, keys)
+	return f.snap
+}
 
 func (f *fakeFacade) AccountsSnapshot(fetch map[string]bool) *reporting.AccountsSnapshot {
 	if fetch == nil {

@@ -28,19 +28,43 @@ func newTestModel(f *fakeFacade, opts ...Option) *Model {
 func TestSnapshotSourceEveryPassStoreGoverned(t *testing.T) {
 	f := &fakeFacade{}
 	src := snapshotSource{facade: f}
-	src.take(false, false)
-	src.take(false, false)
-	src.take(true, false) // full does NOT change the fetch set
-	want := [][]string{nil, nil, nil}
+	src.take(nil, false)
+	src.take(map[string]bool{}, false) // an empty force set is a plain pass
+	want := [][]string{nil, nil}
 	if !reflect.DeepEqual(f.fetchCalls, want) {
-		t.Fatalf("fetch args = %v, want %v (full must not bypass pacing)", f.fetchCalls, want)
+		t.Fatalf("fetch args = %v, want %v", f.fetchCalls, want)
+	}
+	if len(f.forcedCalls) != 0 {
+		t.Fatalf("a plain pass forced %v", f.forcedCalls)
+	}
+}
+
+// A force set bypasses the store's pacing, even in store-only mode: the user
+// asked for exactly those accounts (DESIGN A27).
+func TestSnapshotSourceForcedPass(t *testing.T) {
+	f := &fakeFacade{}
+	src := snapshotSource{facade: f}
+	src.take(map[string]bool{"2": true, "1": true}, true)
+	if want := [][]string{{"1", "2"}}; !reflect.DeepEqual(f.forcedCalls, want) {
+		t.Fatalf("forced args = %v, want %v", f.forcedCalls, want)
+	}
+	// Store-only still governs every account outside the force set.
+	if fc := f.forcedFetchCalls[0]; fc == nil || len(fc) != 0 {
+		t.Fatalf("store-only forced pass fetch set = %v, want a non-nil empty set", fc)
+	}
+	src.take(map[string]bool{"1": true}, false)
+	if fc := f.forcedFetchCalls[1]; fc != nil {
+		t.Fatalf("plain forced pass fetch set = %v, want nil", fc)
+	}
+	if len(f.fetchCalls) != 0 {
+		t.Fatalf("a forced pass also ran a plain pass: %v", f.fetchCalls)
 	}
 }
 
 func TestSnapshotSourceStoreOnlyEmptySet(t *testing.T) {
 	f := &fakeFacade{}
 	src := snapshotSource{facade: f}
-	src.take(false, true)
+	src.take(nil, true)
 	if len(f.fetchCalls) != 1 || f.fetchCalls[0] == nil {
 		t.Fatalf("store_only should pass a non-nil (empty) fetch set, got %v", f.fetchCalls)
 	}
@@ -157,6 +181,7 @@ func TestRootMenuStructure(t *testing.T) {
 		{label: "Switch account…", actionID: "switch"},
 		{label: "Watch accounts", actionID: "watch"},
 		{label: "Auto-switch view", actionID: "auto"},
+		{label: "Refresh usage…", actionID: "refresh-menu"},
 		{label: "Add account…", actionID: "add-menu"},
 		{label: "Disable / enable account…", actionID: "disable-menu"},
 		{label: "Remove account…", actionID: "remove-menu"},

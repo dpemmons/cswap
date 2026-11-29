@@ -38,10 +38,10 @@ func TestFooterDashboard(t *testing.T) {
 	m := newTestModel(&fakeFacade{})
 	d := m.top().(*dashboardScreen)
 	got := footerText(d.footerBindings(m), wideFooter).plain()
-	// Visible: s Switch accounts, w Watch, q Quit.
-	mustContain(t, got, "s Switch accounts", "w Watch", "q Quit")
-	// Hidden: back (escape/left), g Auto view, f Refresh usage, j/k cursor.
-	mustOmit(t, got, "Back", "Auto view", "Refresh")
+	// Visible: s Switch accounts, w Watch, r Refresh all (DESIGN A27), q Quit.
+	mustContain(t, got, "s Switch accounts", "w Watch", "r Refresh all", "q Quit")
+	// Hidden: back (escape/left), g Auto view, the f alias, j/k cursor.
+	mustOmit(t, got, "Back", "Auto view", "f ")
 }
 
 // -- switch (09§3.6) ---------------------------------------------------------
@@ -50,7 +50,7 @@ func TestFooterSwitch(t *testing.T) {
 	m := newTestModel(&fakeFacade{})
 	s := newSwitchScreen()
 	got := footerText(s.footerBindings(m), wideFooter).plain()
-	mustContain(t, got, "enter Switch", "b Best pick", "esc Back")
+	mustContain(t, got, "enter Switch", "b Best pick", "r Refresh this", "esc Back")
 }
 
 // -- watch (09§3.7): enter "Confirm" is gated on selection -------------------
@@ -60,15 +60,17 @@ func TestFooterWatchStateDependence(t *testing.T) {
 	m.snapshot = snapshotOf("1", acct("1", "a@x.com", true, nil))
 	w := newWatchScreen()
 
-	// Monitor mode: s Switch and esc Back show; Confirm and Refresh are hidden.
+	// Monitor mode: s Switch, r Refresh all and esc Back show; Confirm is hidden.
 	mon := footerText(w.footerBindings(m), wideFooter).plain()
-	mustContain(t, mon, "s Switch", "esc Back")
-	mustOmit(t, mon, "Confirm", "Refresh")
+	mustContain(t, mon, "s Switch", "r Refresh all", "esc Back")
+	mustOmit(t, mon, "Confirm", "Refresh this")
 
-	// Arm selection → the priority Enter binding ("Confirm") appears (check_action).
+	// Arm selection → the priority Enter binding ("Confirm") appears
+	// (check_action), and r now refreshes the highlighted account.
 	w.setSelecting(m, true)
 	sel := footerText(w.footerBindings(m), wideFooter).plain()
-	mustContain(t, sel, "s Switch", "enter Confirm", "esc Back")
+	mustContain(t, sel, "s Switch", "enter Confirm", "r Refresh this", "esc Back")
+	mustOmit(t, sel, "Refresh all")
 
 	// Disarm → it vanishes again.
 	w.setSelecting(m, false)

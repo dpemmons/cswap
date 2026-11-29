@@ -27,12 +27,15 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
 	"git.dpemmons.com/dpemmons/cswap/internal/credstore"
+	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
 	"git.dpemmons.com/dpemmons/cswap/internal/paths"
 	"git.dpemmons.com/dpemmons/cswap/internal/printer"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
@@ -335,6 +338,81 @@ func rejectLiveAPIKeyCapture(creds string) error {
 		return cerr.Validation("Active login is an API-key account. Add it with 'cswap --add-token sk-ant-api...' instead of --add-account.")
 	}
 	return nil
+}
+
+// rejectTokenHeldElsewhere refuses a capture whose OAuth token is already stored
+// for a different managed account. A login is one account's credential, so a
+// match means the live credential and the live identity (.claude.json) come
+// from different logins — the state a custom CLAUDE_CONFIG_DIR used to produce
+// on macOS, when the identity came from the dir and the token from the default
+// login — and saving it would file that other account's token under this
+// account's name. Slots of the same identity are skipped: re-adding an account
+// legitimately captures the token its own slot already holds. So is skipSlot,
+// the slot an `add --slot` is about to overwrite: overwriting a mislabelled slot
+// with its rightful login is the repair, not a clash. The refresh token is the
+// comparison key because it is the long-lived half; the access token stands in
+// only when a credential carries no refresh token.
+//
+// A match does not say which side is wrong. The live pair may mix two logins,
+// or the stored slot may be the mislabelled one (an earlier release on macOS
+// stored the default login's token under every config-dir add), so the message
+// names both remedies.
+func rejectTokenHeldElsewhere(s *store.Store, data *store.SequenceData, creds, email, orgUUID, skipSlot string) error {
+	key := oauthTokenKey(creds)
+	if key == "" {
+		return nil
+	}
+	nums := make([]string, 0, len(data.Accounts))
+	for num := range data.Accounts {
+		nums = append(nums, num)
+	}
+	sort.Slice(nums, func(i, j int) bool { return slotLess(nums[i], nums[j]) })
+	for _, num := range nums {
+		rec, _ := recordAt(data, num)
+		if rec == nil || num == skipSlot {
+			continue
+		}
+		otherEmail := rec.str("email")
+		if otherEmail == email && rec.str("organizationUuid") == orgUUID {
+			continue
+		}
+		stored, err := s.ReadAccountCredentials(num, otherEmail)
+		if err != nil || oauthTokenKey(stored) != key {
+			continue
+		}
+		return cerr.Validation("The current login's token is already stored for Account %s (%s), "+
+			"but the current login says it is %s. One login belongs to one account, so either the "+
+			"current credential and account details come from different logins, or Account %s was "+
+			"saved under the wrong account. Nothing was saved. If Account %s is wrong, log in as %s "+
+			"and re-add it, or remove it with 'cswap remove %s'; otherwise log in again as %s and retry.",
+			num, otherEmail, email, num, num, otherEmail, num, email)
+	}
+	return nil
+}
+
+// oauthTokenKey is the token rejectTokenHeldElsewhere compares: the refresh
+// token, else the access token, else "".
+func oauthTokenKey(creds string) string {
+	data := oauth.ExtractOAuthData(creds)
+	if data == nil {
+		return ""
+	}
+	if rt, _ := data["refreshToken"].(string); rt != "" {
+		return rt
+	}
+	at, _ := data["accessToken"].(string)
+	return at
+}
+
+// slotLess orders slot keys numerically, falling back to string order for a
+// key that is not a number, so the reported clash is deterministic.
+func slotLess(a, b string) bool {
+	ai, aerr := strconv.Atoi(a)
+	bi, berr := strconv.Atoi(b)
+	if aerr == nil && berr == nil {
+		return ai < bi
+	}
+	return a < b
 }
 
 // readLiveConfigText reads the live ~/.claude.json text, mapping the two Python

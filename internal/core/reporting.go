@@ -36,6 +36,13 @@ func (sw *Switcher) AccountsSnapshot(fetch map[string]bool) *reporting.AccountsS
 	return reporting.Snapshot(sw.Store, fetch)
 }
 
+// AccountsSnapshotForced delegates to reporting.SnapshotForced: a snapshot
+// after fetching the accounts in force regardless of their poll plan, serve TTL
+// or backoff (DESIGN A27). The tui.Facade pins it for the refresh actions.
+func (sw *Switcher) AccountsSnapshotForced(fetch, force map[string]bool) *reporting.AccountsSnapshot {
+	return reporting.SnapshotForced(sw.Store, fetch, force)
+}
+
 // UsageFetchStamps delegates to reporting.UsageFetchStamps: the pure
 // usage-fetch-stamp read the TUI watch view diffs to flash refreshed rows
 // (spec 02§13 usage_fetch_stamps). Not pinned by any frozen interface; exposed

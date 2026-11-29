@@ -73,7 +73,20 @@ type AccountsSnapshot struct {
 // *core.Switcher's frozen AccountsSnapshot method delegates here.
 func Snapshot(s *store.Store, fetch map[string]bool) *AccountsSnapshot {
 	infos := BuildAccountsInfo(s)
-	entries := CollectUsageEntries(s, infos, fetch)
+	return snapshotOf(s, infos, CollectUsageEntries(s, infos, fetch))
+}
+
+// SnapshotForced is Snapshot after fetching the accounts in force regardless of
+// their poll plan, serve TTL or backoff — the user asked for fresh numbers —
+// while every other account is collected under fetch exactly as Snapshot would
+// (so a store-only caller's empty set still fetches nothing else). Slots whose
+// usage cannot be fetched (a dead token, no credentials) keep their sentinel.
+func SnapshotForced(s *store.Store, fetch, force map[string]bool) *AccountsSnapshot {
+	infos := BuildAccountsInfo(s)
+	return snapshotOf(s, infos, collectUsageEntries(s, infos, fetch, force))
+}
+
+func snapshotOf(s *store.Store, infos []AccountInfo, entries map[string]usage.UsageEntry) *AccountsSnapshot {
 	data, _ := s.ReadSequence()
 	models := configuredModels(s)
 

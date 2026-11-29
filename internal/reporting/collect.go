@@ -46,6 +46,16 @@ var staggerSleep = func(d time.Duration) { time.Sleep(d) }
 // engine / TUI watch view). Final eligibility is decided atomically by
 // store.Usage.Reserve. Sentinels are re-derived every pass and never persisted.
 func CollectUsageEntries(s *store.Store, infos []AccountInfo, fetch map[string]bool) map[string]usage.UsageEntry {
+	return collectUsageEntries(s, infos, fetch, nil)
+}
+
+// collectUsageEntries is CollectUsageEntries with a force set: the accounts the
+// user asked to refresh by name. They are reserved with usage.ReserveForced, so
+// a fresh reading, a parked poll plan or a failure backoff does not stop them;
+// every other account follows fetch exactly as before. Sentinel slots (dead
+// token, no credentials, an owned expired token, an API key) are never fetched,
+// forced or not: there is nothing a fetch could learn.
+func collectUsageEntries(s *store.Store, infos []AccountInfo, fetch, force map[string]bool) map[string]usage.UsageEntry {
 	st := s.Usage
 	identities := make(map[string]usage.Identity, len(infos))
 	infoByNum := make(map[string]AccountInfo, len(infos))
@@ -75,13 +85,16 @@ func CollectUsageEntries(s *store.Store, infos []AccountInfo, fetch map[string]b
 	}
 
 	// requested keeps sequence order so the fetch stagger indexes deterministically.
-	var requested []string
+	var requested, forced []string
 	for _, info := range infos {
 		num := strconv.Itoa(info.Number)
 		if _, has := sentinels[num]; has {
 			continue
 		}
-		if fetch == nil || fetch[num] {
+		switch {
+		case force[num]:
+			forced = append(forced, num)
+		case fetch == nil || fetch[num]:
 			requested = append(requested, num)
 		}
 	}
@@ -89,8 +102,10 @@ func CollectUsageEntries(s *store.Store, infos []AccountInfo, fetch map[string]b
 	// The network client is nil in store-only contexts (a bare store built with
 	// no oauth.Client); skip the reserve/fetch pass entirely rather than claim
 	// slots we cannot fetch. Python always has the oauth module available.
-	if s.OAuth != nil && len(requested) > 0 {
-		toFetch, _ := st.Reserve(requested, identities, fetch == nil)
+	if s.OAuth != nil && len(requested)+len(forced) > 0 {
+		toFetch, _ := st.ReserveForced(forced, identities)
+		won, _ := st.Reserve(requested, identities, fetch == nil)
+		toFetch = append(toFetch, won...)
 		if len(toFetch) > 0 {
 			pre := entries
 			fetchInfos := make([]AccountInfo, 0, len(toFetch))

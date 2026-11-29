@@ -443,10 +443,56 @@ supported way to repair an account whose refresh token has died (`usageStatus:
 relogin_required`): log in with the account in Claude Code, then re-run
 `cswap add`. The refresh also clears any `cswap auto` quarantine on that slot.
 
+Any add that stores a credential in a slot, new or refreshed, also drops that
+slot's poll schedule, failure backoff and dead-token state, so the slot is
+fetched again on the next poll. Without this, a slot whose old reading said
+100% would not be polled again until that window reset. The old reading stays
+on screen until that fetch replaces it.
+
+To add an account without disturbing the default login (and every Claude Code
+session using it), log in under a throwaway config dir and add from there:
+
+```
+d=$(mktemp -d)
+CLAUDE_CONFIG_DIR=$d claude          # /login as the account, then /exit
+CLAUDE_CONFIG_DIR=$d cswap add
+```
+
+`add` reads both the identity and the credential from that login. On macOS,
+Claude Code keeps it in the Keychain under `Claude Code-credentials-<hash>`,
+where the hash is the first 8 hex digits of the SHA-256 of the
+`CLAUDE_CONFIG_DIR` value, and `add` reads that item. A managed API key for that
+dir lives under `Claude Code-<hash>`. Do not run `/logout` in
+that session: it revokes the token `add` just stored. Remove the dir afterwards
+(and, on macOS, the Keychain item); a later `claude` run there would refresh
+the token and invalidate cswap's copy.
+
+`add` refuses to store a credential whose token another managed account already
+holds:
+
+```
+The current login's token is already stored for Account <n> (<other>), but the
+current login says it is <email>. One login belongs to one account, so either
+the current credential and account details come from different logins, or
+Account <n> was saved under the wrong account. ...
+```
+
+A login is one account's credential, so a match means one side is wrong, and
+`add` cannot tell which. Either the live credential and identity come from
+different logins, or the named slot was stored under the wrong name. Earlier
+releases did the latter on macOS with a custom `CLAUDE_CONFIG_DIR`: `add`
+paired the dir's identity with the default login's token. To repair such a
+slot, log in as its account and re-add it, or overwrite it with
+`add --slot <n>`: the slot being overwritten is exempt from the check. Re-adding
+an account whose own slot already holds the same token is not a clash either.
+
 ### Files
 
-Reads the live `~/.claude.json` and credentials store. Writes `sequence.json`,
-`configs/`, and `credentials/` (or the macOS Keychain).
+Reads the live `~/.claude.json` (or `<CLAUDE_CONFIG_DIR>/.claude.json`) and the
+live credential: on macOS the Keychain item for that config dir, otherwise the
+`.credentials.json` file in it. Reads every other slot's backup to check for a
+token clash. Writes `sequence.json`, `configs/`, `credentials/` (or the macOS
+Keychain), and the slot's row in `cache/usage.json`.
 
 ### Exit status
 
@@ -1575,16 +1621,37 @@ stdout; a bare `cswap` invoked from a pipe or non-interactive context prints the
 `no command given` usage error instead of opening the dashboard.
 
 A keybinding bar at the bottom of each screen lists the keys available there:
-on the dashboard, `s` switch accounts, `w` watch, `q` quit; on the switch
-screen, `enter` switch, `b` best pick, `esc` back; on the watch screen, `s`
-switch (`enter` confirm while a target is selected), `esc` back; on the
-auto-switch screen, `l` go live / dry-run, `t` threshold (with `←`/`→` to adjust
-and `enter` to finish while adjusting), `esc` back.
+on the dashboard, `s` switch accounts, `w` watch, `r` refresh all, `q` quit; on
+the switch screen, `enter` switch, `b` best pick, `r` refresh this, `esc` back;
+on the watch screen, `s` switch, `r` refresh all (while a target is selected,
+`enter` confirm and `r` refresh this), `esc` back; on the auto-switch screen,
+`l` go live / dry-run, `t` threshold (with `←`/`→` to adjust and `enter` to
+finish while adjusting), `esc` back.
 
-The dashboard's menu nests: "Add account…", "Disable / enable account…" and
-"Remove account…" each open a submenu, and `esc` or `←` returns to the
-level above. The two submenus that list accounts show one row per managed
-account, and those rows track the roster as it changes: an account removed,
+The refresh keys fetch usage now. "Refresh all" fetches every account; "refresh
+this" fetches the account under the cursor. Both bypass the pacing that
+governs the dashboard's own polling: an account read recently, one in a
+failure backoff, and one whose poll is parked until its window resets are all
+fetched, including one whose last fetch failed a moment ago. Some accounts are
+still not fetched:
+
+- one whose fetch is still in flight, claimed by any `cswap` within the last
+  10 seconds;
+- one with nothing to fetch with: a dead refresh token, no stored credentials,
+  or an API key;
+- the active account while its access token has expired and Claude Code or a
+  live session is running, because only that owner may refresh it.
+
+A refresh pressed while a poll is running starts as soon as that poll
+finishes. `f` still works as refresh
+all, the key that action had when it was hidden.
+
+The dashboard's menu nests: "Refresh usage…", "Add account…", "Disable /
+enable account…" and "Remove account…" each open a submenu, and `esc` or `←`
+returns to the level above. "Refresh usage…" lists "All accounts" and then
+each account; choosing an account refreshes it and stays in the submenu, so
+several can be refreshed in turn. The submenus that list accounts show one row
+per managed account, and those rows track the roster as it changes: an account removed,
 added, renamed, or disabled from another `cswap` instance or by the
 auto-switch engine appears, disappears, or relabels itself on the next
 poll, rather than at the next visit to the submenu. A remove row also
@@ -1592,13 +1659,15 @@ carries the account's state, in the account card's colors — `● active` for
 the account currently signed in, `(disabled)` in the warning color for one
 held out of rotation.
 
-While either of those submenus is open, the accounts monitor above it shows
+While the disable or remove submenu is open, the accounts monitor above it shows
 only the active account's card, without the per-account rows it shows on
 every other screen. The submenu is already listing the roster; the card
 above states which account the terminal is signed in to now, which is what
-the list itself cannot say about the row the cursor happens to be on.
+the list itself cannot say about the row the cursor happens to be on. The
+refresh submenu keeps the per-account rows, because they are what a refresh
+changes.
 
-Selecting an account in either submenu acts on the roster as it is at that
+Selecting an account in any of these submenus acts on the roster as it is at that
 moment, not as it was when the submenu was drawn. An account that has left
 the roster in between is reported and nothing is done — including on the
 disable path, which has no confirmation step. The removal confirmation
@@ -2291,7 +2360,7 @@ cswap reads the following environment variables.
 
 | Variable | Effect |
 |----------|--------|
-| `CLAUDE_CONFIG_DIR` | Overrides the Claude Code config home: the global config is `<dir>/.claude.json` and credentials are `<dir>/.credentials.json`. `cswap env` and `cswap run` treat any set value as a preset and override it with the session profile they prepare. For every other command the effect depends on the value: a cswap session pin — a value inside `<backup_root>/sessions/`, as set by `cswap env` — is ignored, and the command operates on the default login and prints `This shell is pinned via cswap env; operating on the default login.` to stderr; a custom value outside `<backup_root>/sessions/` is honored. The default-profile mirror used by session sharing deliberately ignores this and reads the real `~/.claude` profile. |
+| `CLAUDE_CONFIG_DIR` | Overrides the Claude Code config home: the global config is `<dir>/.claude.json` and credentials are `<dir>/.credentials.json`, or on macOS the Keychain item `Claude Code-credentials-<hash>` (the first 8 hex digits of the SHA-256 of the value), which is where Claude Code keeps a custom config dir's login; a managed API key for the dir is under `Claude Code-<hash>`. `cswap env` and `cswap run` treat any set value as a preset and override it with the session profile they prepare. For every other command the effect depends on the value: a cswap session pin — a value inside `<backup_root>/sessions/`, as set by `cswap env` — is ignored, and the command operates on the default login and prints `This shell is pinned via cswap env; operating on the default login.` to stderr; a custom value outside `<backup_root>/sessions/` is honored. The default-profile mirror used by session sharing deliberately ignores this and reads the real `~/.claude` profile. |
 | `XDG_DATA_HOME` | On Linux/WSL, selects the backup-root parent: `<XDG_DATA_HOME>/claude-swap`. Ignored when unset, empty, or non-absolute; a leading `~` is expanded. |
 | `HOME` | The user's home directory; the base for `~/.claude.json`, `~/.claude/`, `~/.local/share`, `~/.claude-swap-backup`, and `~/go/bin`. |
 | `WSL_DISTRO_NAME` | When non-empty, the platform is detected as WSL (which uses the Linux/WSL backup-root layout). |

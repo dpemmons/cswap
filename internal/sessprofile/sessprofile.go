@@ -131,10 +131,23 @@ func resolveProfilePath(p string) string {
 // UNRESOLVED env var string (never a resolved/realpath variant) with SHA-256
 // and takes the first 8 hex characters.
 func KeychainServiceName(sessionDir string) string {
-	normalized := norm.NFC.String(sessionDir)
-	sum := sha256.Sum256([]byte(normalized))
-	digest := hex.EncodeToString(sum[:])[:8]
-	return "Claude Code-credentials-" + digest
+	return "Claude Code-credentials-" + configDirDigest(sessionDir)
+}
+
+// ManagedKeychainServiceName is the Keychain service Claude Code keeps a
+// managed API key under for this CLAUDE_CONFIG_DIR value: the same hash on the
+// bare "Claude Code" service (Claude Code builds both names from one template,
+// "Claude Code" + suffix + "-" + digest, where the OAuth suffix is "-credentials"
+// and the managed-key suffix is empty).
+func ManagedKeychainServiceName(configDir string) string {
+	return "Claude Code-" + configDirDigest(configDir)
+}
+
+// configDirDigest is the first 8 hex characters of the SHA-256 of the
+// NFC-normalized, unresolved CLAUDE_CONFIG_DIR value.
+func configDirDigest(dir string) string {
+	sum := sha256.Sum256([]byte(norm.NFC.String(dir)))
+	return hex.EncodeToString(sum[:])[:8]
 }
 
 // StaleMarkerPath returns <sessionDir>/.cswap-stale-credentials.

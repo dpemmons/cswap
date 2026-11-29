@@ -3230,3 +3230,118 @@ Reverting each piece reddens a test in `ratelimit_test.go`:
 - the 5h, margin, and 429-only conditions redden the `has 5h window`,
   `near threshold`, and `other error` cases of
   `TestRateLimitHoldDoesNotApply`.
+
+## A27. Forced refresh, config-dir logins, and stale readings after an add (Go-side deviation from Python)
+
+Measured on dpemmons-m1studio on 2026-11-27 (cswap 0.1.10). Nine accounts were
+re-added with `CLAUDE_CONFIG_DIR=<tmp> claude` → `/login` →
+`CLAUDE_CONFIG_DIR=<tmp> cswap add`. Every one of them then showed the same
+usage figures (7d 100%, Fable 76%), and nothing in the TUI would fetch them
+again. Three defects combined.
+
+1. **`add` mixed two logins on macOS.** Claude Code 2.1.332 names its Keychain
+   services with one template, `` `Claude Code${OAUTH_FILE_SUFFIX}${suffix}${hash}` ``.
+   `suffix` is `-credentials` for OAuth and empty for a managed API key.
+   `hash` is `-<sha256(value)[:8]>` whenever `CLAUDE_CONFIG_DIR` is set.
+   cswap read the identity from `<dir>/.claude.json` but the token from the
+   default `Claude Code-credentials` item, so all nine slots got the default
+   login's token under nine different names. The ten hashed items in the login
+   Keychain, each created seconds before its `add`, confirmed it, and each
+   item's token resolved to the expected account through `/api/oauth/profile`.
+
+   `credstore.activeOAuthService` and `activeManagedService` now pick the hashed
+   services whenever `CLAUDE_CONFIG_DIR` is set, for reading, writing and
+   deleting both halves of the live credential. A cswap session pin never
+   reaches them, because the CLI unsets a session-profile value first.
+
+   `add` also refuses a credential whose refresh token (or, failing that,
+   access token) another slot of a different identity already holds
+   (`lifecycle.rejectTokenHeldElsewhere`). Either fix alone would have stopped
+   this at the second add. The check cannot tell which side is wrong, so its
+   message names both remedies. The slot an `add --slot` overwrites is exempt,
+   since overwriting a mislabelled slot with its rightful login is the repair.
+   Slots this bug already mislabelled surface through the same refusal.
+
+2. **A parked plan outlived the credential that produced it.** A 100% reading
+   parks the slot's poll plan until the window resets, five days away here, so
+   the new credential was never polled. `usage.Store.ClearDeadToken`, which
+   every credential-landing site (add, add-token, import) already calls, now
+   also drops the poll plan, the backoff and any claim, so the slot is due at
+   once.
+
+   It keeps `lastGood`, `fetchedAt` and `last429At`. Refresh-in-place re-adds
+   the live account, and A26's rate-limit hold needs that reading to keep a
+   429-starved account instead of failing over blind. The next pass replaces
+   the reading anyway.
+
+3. **The TUI had no way to fetch on demand.** 09§2.8's `action_refresh_full` (a
+   hidden `f`) deliberately ran a store-paced pass, so it could not fetch a
+   parked, fresh or backed-off slot. The `tui.Facade` (frozen by A13) gains
+   `AccountsSnapshotForced(fetch, force)`, which calls
+   `reporting.SnapshotForced`. That reserves the `force` slots with
+   `usage.Store.ReserveForced` and collects every other slot under `fetch`
+   exactly as a plain snapshot would, so a store-only caller still fetches
+   nothing else.
+
+   A forced reserve ignores the poll plan, the serve TTL and the failure
+   backoff. It still refuses a dead token and a live claim. Claims are now
+   tracked by `claimedAt`: `reserve` and `Claim` stamp it and `Record` clears
+   it. `lastAttemptAt` cannot serve, because `Record` stamps it when a fetch
+   lands, which would refuse a refresh for 10 seconds after every fetch,
+   including the failed one the user wants to redo. Sentinel slots (dead token,
+   no credentials, API key, an owned expired active token) are never requested.
+
+   Visible keys:
+   - `r` refreshes all accounts on the dashboard and the watch page;
+   - `r` refreshes the highlighted account on the switch screen and on the
+     watch page while selecting;
+   - a "Refresh usage…" submenu offers both, and it keeps the monitor's
+     per-account rows on screen, since those are the rows a refresh changes;
+   - `f` remains as a hidden alias.
+
+   A refresh pressed during a pass is queued and starts when that pass lands.
+
+Landed just before this change: `keychain.realExec` refuses to run from a test binary
+(`testing.Testing()`) and reports an unusable Keychain. A test that forgets
+to inject a Fake used to raise a Keychain ACL dialog on the developer's Mac for
+every access. The reporting, switching, lifecycle and core test helpers now
+inject Fakes.
+
+Reverting each piece reddens a named test:
+
+- the hashed OAuth service, on read and write:
+  `TestActiveCredential_CustomConfigDirUsesHashedService_macOS`. On delete, and
+  the hashed managed-key service:
+  `TestActiveCredential_CustomConfigDirAPIKeyWrite_macOS` and
+  `TestActiveCredential_CustomConfigDirIgnoresDefaultKey_macOS`;
+- the clash check, on the new-add and refresh-in-place paths:
+  `TestAddRefusesTokenHeldByAnotherAccount` and
+  `TestAddRefreshInPlaceRefusesTokenHeldByAnotherAccount`. Its same-identity
+  skip: `TestAddSameAccountSameTokenIsNotAClash`. Its access-token fallback:
+  `TestAddRefusesAccessTokenHeldByAnotherAccount`. Its displaced-slot
+  exemption: `TestAddSlotOverwritingTheClashingSlotIsAllowed`;
+- the reset dropping the plan, and its keeping the reading:
+  `TestClearDeadTokenMakesSlotDueAndKeepsReading`;
+- the forced reserve's bypass, its claim refusal, its dead-token refusal and
+  its keying on `claimedAt`: the cases of `TestReserveForced`. The claim that
+  `reserve` stamps and `Record` releases: `TestRecordReleasesClaim`;
+- the collector's use of the forced reserve:
+  `TestCollect_ForcedFetchesParkedAccountsOnly`. Its keeping `fetch` for the
+  other slots: `TestCollect_ForcedRespectsStoreOnlyForTheRest`;
+- the snapshot source's forced branch, including passing store-only through:
+  `TestSnapshotSourceForcedPass` and `TestTickRefreshCarriesForceSet`. The
+  re-tick for a refresh queued mid-pass:
+  `TestForcedRefreshQueuedDuringPassRunsAfterIt`;
+- each key: `TestRefreshKeyDashboardRefreshesAll`,
+  `TestRefreshKeyWatchMonitorRefreshesAll`,
+  `TestRefreshKeyWatchSelectingRefreshesHighlighted` and
+  `TestRefreshKeySwitchScreenRefreshesHighlighted`. The submenu staying open
+  after a per-account refresh: `TestRefreshMenuRows`. Its kept usage rows:
+  `TestRefreshFrameKeepsUsageRows`;
+- the test-binary guard: `TestRealExecRefusesFromTestBinary`. That test proves
+  a stand-in binary at an injected path never runs, so the check never forks
+  the real `security`.
+
+One check is redundant by design: a dead-token slot is skipped twice under
+force, once as a sentinel and once by `ReserveForced`. Removing either one
+alone leaves `TestCollect_ForcedSkipsDeadToken` green.
