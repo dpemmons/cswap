@@ -177,6 +177,19 @@ func Switch(s *store.Store, strategy *string, jsonOut bool, models []string, mod
 	n := len(sequence)
 	for offset := 1; offset < n; offset++ {
 		candidate := itoa(sequence[(currentIndex+offset)%n])
+		// A set-aside slot (DESIGN A29) holds another account's token. This loop
+		// decides on its own inline tests (DESIGN A19's exception), so it needs
+		// its own skip: performSwitch would refuse the slot anyway, but as an
+		// error that ends the rotation instead of moving on to the next slot.
+		if sa, ok := store.SetAsideFromData(data, candidate); ok {
+			msg := "Account-" + candidate + " " + sa.Marker()
+			if jsonOut {
+				warnings = append(warnings, "Skipped "+msg)
+			} else {
+				printOut(printer.Accent("Skipping") + " " + msg)
+			}
+			continue
+		}
 		if disabledFromData(data, candidate) {
 			if jsonOut {
 				warnings = append(warnings, "Skipped Account-"+candidate+" (disabled)")
@@ -303,15 +316,20 @@ func switchFreshMachine(s *store.Store, strategyLabel string, jsonOut bool, warn
 	target := itoa(prefInt)
 	// Whether the preferred target is skipped is store.RotationEligible's call —
 	// the one owner of the rule (DESIGN A18/A19) — while the two halves are still
-	// read apart here only to WORD the notice, which says "(disabled)" or names
-	// the re-add command. A19's exception is for the rotation loop in Switch,
+	// read apart here only to WORD the notice, which names the set-aside owner,
+	// says "(disabled)", or names the re-add command. A19's exception is for the rotation loop in Switch,
 	// which decides on its own inline tests; nothing on this path decides on one.
 	targetDisabled := disabledFromData(data, target)
+	targetSetAside, isSetAside := store.SetAsideFromData(data, target)
 	if !s.RotationEligible(data, target) {
 		var reason, consoleReason string
-		if targetDisabled {
+		switch {
+		case isSetAside:
+			reason = targetSetAside.Marker()
+			consoleReason = reason
+		case targetDisabled:
 			reason, consoleReason = "(disabled)", "(disabled)"
-		} else {
+		default:
 			reason = "(no stored credentials/config)"
 			consoleReason = "(no stored credentials/config, re-add with cswap --add-account --slot " + target + ")"
 		}
@@ -331,15 +349,29 @@ func switchFreshMachine(s *store.Store, strategyLabel string, jsonOut bool, warn
 			}
 		}
 		if fallback == "" {
-			anySwitchable := false
+			// A switchable slot out of rotation is disabled or set aside, and
+			// only the first is undone by `cswap enable`: the error names the
+			// remedy that works. A slot that is both still needs the right login.
+			disabledOnly, firstSetAside := false, ""
 			for _, num := range sequence {
-				if s.AccountIsSwitchable(itoa(num)) {
-					anySwitchable = true
-					break
+				cand := itoa(num)
+				if !s.AccountIsSwitchable(cand) {
+					continue
+				}
+				switch {
+				case store.IsSetAside(data, cand):
+					if firstSetAside == "" {
+						firstSetAside = cand
+					}
+				case disabledFromData(data, cand):
+					disabledOnly = true
 				}
 			}
-			if anySwitchable {
+			switch {
+			case disabledOnly:
 				return nil, cerr.Config("No accounts remain in rotation. Re-enable one with: cswap enable <num|email>")
+			case firstSetAside != "":
+				return nil, cerr.Config("No accounts remain in rotation: %s", store.SetAsideRefusalFrom(data, firstSetAside))
 			}
 			return nil, cerr.Config("No managed accounts have valid stored credentials/config. Re-add a slot with: cswap --add-account --slot <number>")
 		}

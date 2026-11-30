@@ -414,6 +414,47 @@ func TestClearDeadTokenMakesSlotDueAndKeepsReading(t *testing.T) {
 	}
 }
 
+// DropReading removes the named slots' rows outright — reading, history and
+// fetch state alike, whatever identity the row carries — and leaves every
+// other row and the machine-wide burn log as they were (DESIGN A28, A29).
+func TestDropReadingRemovesRowsAndKeepsBurnLog(t *testing.T) {
+	_, dir := storeAt(t, t0)
+	recordAt(t, dir, t0, "1", 40, true, "max")
+	recordAt(t, dir, t0+25*60, "1", 45, true, "max") // one burn record
+	recordAt(t, dir, t0+25*60, "2", 70, false, "max")
+	recordAt(t, dir, t0+25*60, "3", 20, false, "max")
+	s := NewStore(dir, fakeAt(t0+30*60))
+	ids := map[string]Identity{"1": {Email: "1@x.com"}, "2": {Email: "2@x.com"}, "3": {Email: "3@x.com"}}
+	if err := s.Record(map[string]FetchRecord{"2": {Error: "http-429"}}, ids); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.DropReading([]string{"2", "9"}); err != nil {
+		t.Fatalf("DropReading: %v", err)
+	}
+	e := s.Entries(ids)
+	if got := e["2"]; got.LastGood != nil || got.FetchedAt != nil || got.Last429At != nil || len(got.History) != 0 || got.ConsecutiveFailures != 0 {
+		t.Errorf("slot 2 kept part of its row: %+v", got)
+	}
+	if e["1"].LastGood == nil || e["3"].LastGood == nil {
+		t.Errorf("DropReading touched another slot: 1=%+v 3=%+v", e["1"], e["3"])
+	}
+	if got := len(e["1"].Burns); got != 1 {
+		t.Errorf("burn log has %d records after DropReading, want 1", got)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "usage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]any
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := top["accounts"].(map[string]any)["2"]; present {
+		t.Errorf("slot 2's row is still on disk: %s", body)
+	}
+}
+
 // TestWriteRoundTrip proves a Go-written file re-reads identically and stays
 // schema-v2 (DESIGN A1 round-trip fidelity).
 func TestWriteRoundTrip(t *testing.T) {

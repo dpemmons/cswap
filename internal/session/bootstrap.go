@@ -94,10 +94,6 @@ func (m *Manager) bootstrap(sessionDir, accountNum, email, orgUUID string) error
 	// orgUUID is part of the seed signature for parity with _bootstrap but the
 	// seed itself is identity-agnostic (validation compares org, not bootstrap).
 	_ = orgUUID
-	// Claude reads the keychain before the plaintext file — a stale hashed entry
-	// from an earlier profile at this path would shadow the seed.
-	sessprofile.DeleteMacOSKeychainEntry(m.kc, sessionDir)
-
 	creds, err := m.accounts.ReadAccountCredentials(accountNum, email)
 	if err != nil {
 		return err
@@ -107,6 +103,23 @@ func (m *Manager) bootstrap(sessionDir, accountNum, email, orgUUID string) error
 			"Account-%s has no stored credentials. Re-add with: cswap --add-account --slot %s",
 			accountNum, accountNum)
 	}
+	// A shared-token slot (DESIGN A29) is refused before anything is written:
+	// the live login or a differently-labelled slot holds the same lineage.
+	// Seeding the session would make it a second holder of that refresh token,
+	// and whichever of the two refreshes first leaves the other a consumed
+	// generation — so skipping only cswap's own refresh would not save the
+	// other login; the Claude Code launched on the session refreshes it too. A
+	// setup token has no refresh token to rotate, so it is not refused.
+	if hasRefreshToken(creds) && m.accounts.HoldsSharedToken(accountNum) {
+		return cerr.Session(
+			"Account-%s holds a token another login also holds; a session on it would refresh that token and "+
+				"log the other login out, so none was started. Find out which account the token is with: cswap doctor",
+			accountNum)
+	}
+
+	// Claude reads the keychain before the plaintext file — a stale hashed entry
+	// from an earlier profile at this path would shadow the seed.
+	sessprofile.DeleteMacOSKeychainEntry(m.kc, sessionDir)
 
 	// One proactive refresh so the profile starts with a fresh access token;
 	// persist a possibly-rotated refresh token back to backup. Setup-token

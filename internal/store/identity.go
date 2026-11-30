@@ -166,6 +166,27 @@ func (s *Store) FindAccountSlot(data *SequenceData, email, orgUUID string) strin
 	return ""
 }
 
+// FindAccountSlots returns every slot key whose record matches the composite
+// identity (email, organizationUuid), in ascending slot order, or nil when none
+// does. It is FindAccountSlot without the first-match cut-off, with the same
+// exact comparison: a roster can carry two records under one identity after a
+// bad add or import (the "both authenticate as" warning, spec 02§13), and a
+// caller that must act on exactly one owner slot — doctor's relabel, DESIGN
+// A29 — has to see them all to refuse.
+func (s *Store) FindAccountSlots(data *SequenceData, email, orgUUID string) []string {
+	if data == nil {
+		return nil
+	}
+	var out []string
+	for _, num := range sortedSlotKeys(data) {
+		rec := decodeRecord(data.Accounts[num])
+		if strField(rec, "email") == email && strField(rec, "organizationUuid") == orgUUID {
+			out = append(out, num)
+		}
+	}
+	return out
+}
+
 // AccountExists reports whether an account with the composite identity is
 // managed (spec 01§5.1 _account_exists).
 func (s *Store) AccountExists(email, orgUUID string) bool {
@@ -388,7 +409,8 @@ func (s *Store) AccountIsSwitchable(num string) bool {
 }
 
 // RotationEligible is the sole owner of the automatic-rotation eligibility rule
-// (spec 01§8.4 switchable_account_numbers): switchable and not disabled. Every
+// (spec 01§8.4 switchable_account_numbers): switchable, not disabled, and not set
+// aside (DESIGN A29 — a slot verified to hold another account's token). Every
 // surface that asks "may automatic selection pick this slot" must ask through
 // here, so the rule can never drift between them (DESIGN A18). It does not know
 // about the auto-switch engine's transient quarantine (autoswitch_state.json),
@@ -396,9 +418,9 @@ func (s *Store) AccountIsSwitchable(num string) bool {
 // now".
 //
 // data must be the caller's already-loaded sequence data and is the ONLY source
-// for the disabled half, while the switchable half re-reads the backups itself.
-// nil data therefore carries no disabled information at all — it is not "nothing
-// is disabled" — so it returns false. Fail-closed is the only safe direction
+// for the disabled and set-aside halves, while the switchable half re-reads the
+// backups itself. nil data therefore carries no disabled or set-aside
+// information at all — it is not "nothing is disabled" — so it returns false. Fail-closed is the only safe direction
 // here: the false negative merely omits a slot from automatic selection, whereas
 // a false positive would let automatic selection pick a slot the user
 // deliberately held out of rotation.
@@ -406,7 +428,7 @@ func (s *Store) RotationEligible(data *SequenceData, num string) bool {
 	if data == nil {
 		return false
 	}
-	return s.AccountIsSwitchable(num) && !disabledFromData(data, num)
+	return s.AccountIsSwitchable(num) && !disabledFromData(data, num) && !IsSetAside(data, num)
 }
 
 // SwitchableAccountNumbers returns the rotation-eligible slots in sequence order

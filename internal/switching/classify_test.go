@@ -27,6 +27,7 @@ func TestClassifyOutgoing(t *testing.T) {
 
 	tests := []struct {
 		name        string
+		label       string // the outgoing slot's email; "" means curEmail
 		setup       func(t *testing.T, s *store.Store) (orig string, prov *Provenance, data *store.SequenceData)
 		wantKind    string
 		wantForeign string
@@ -115,12 +116,49 @@ func TestClassifyOutgoing(t *testing.T) {
 			},
 			wantKind: "alien",
 		},
+		// Re-baselined for DESIGN A29 (the accepted Python-parity deviation).
+		// Python, and this row until then, answered "unresolved" here, and the
+		// switch then backed ghost's token up into slot 1 under a@x.com.
 		{
-			name: "unresolved: personal (org-less) identity matching no slot fails open",
+			name: "alien: personal (org-less) identity whose email differs from the outgoing label",
 			setup: func(t *testing.T, s *store.Store) (string, *Provenance, *store.SequenceData) {
 				seedBackup(t, s, "1", curEmail, oauthCreds("a", "refA"), "")
 				orig := oauthCreds("live", "refLive")
 				return orig, &Provenance{Live: &orig, Resolved: id("uuid-ghost", "ghost@x.com", "")}, mkData("uuid-2")
+			},
+			wantKind: "alien",
+		},
+		{
+			name:  "unresolved: personal identity under an add-token placeholder label fails open",
+			label: "setup-token-1@token.local",
+			setup: func(t *testing.T, s *store.Store) (string, *Provenance, *store.SequenceData) {
+				const placeholder = "setup-token-1@token.local"
+				seedBackup(t, s, "1", placeholder, oauthCreds("a", "refA"), "")
+				orig := oauthCreds("live", "refLive")
+				recs := map[string]json.RawMessage{
+					"1": record(map[string]any{"email": placeholder, "organizationUuid": "", "uuid": ""}),
+					"2": record(map[string]any{"email": "b@x.com", "organizationUuid": "", "uuid": "uuid-2"}),
+				}
+				return orig, &Provenance{Live: &orig, Resolved: id("uuid-ghost", "ghost@x.com", "")},
+					seqData(ptrInt(1), []int{1, 2}, recs)
+			},
+			wantKind: "unresolved",
+		},
+		{
+			name: "unresolved: personal identity naming the outgoing label in another case fails open",
+			setup: func(t *testing.T, s *store.Store) (string, *Provenance, *store.SequenceData) {
+				seedBackup(t, s, "1", curEmail, oauthCreds("a", "refA"), "")
+				orig := oauthCreds("live", "refLive")
+				return orig, &Provenance{Live: &orig, Resolved: id("", "A@X.com", "")}, mkData("uuid-2")
+			},
+			wantKind: "unresolved",
+		},
+		{
+			name: "unresolved: an email-less identity matching no slot fails open",
+			setup: func(t *testing.T, s *store.Store) (string, *Provenance, *store.SequenceData) {
+				seedBackup(t, s, "1", curEmail, oauthCreds("a", "refA"), "")
+				orig := oauthCreds("live", "refLive")
+				return orig, &Provenance{Live: &orig, Resolved: id("uuid-ghost", "", "")}, mkData("uuid-2")
 			},
 			wantKind: "unresolved",
 		},
@@ -129,7 +167,11 @@ func TestClassifyOutgoing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestStore(t, nil)
 			orig, prov, data := tc.setup(t, s)
-			kind, foreign := classifyOutgoing(s, "1", curEmail, orig, prov, data)
+			label := tc.label
+			if label == "" {
+				label = curEmail
+			}
+			kind, foreign := classifyOutgoing(s, "1", label, orig, prov, data)
 			if kind != tc.wantKind || foreign != tc.wantForeign {
 				t.Fatalf("got (%q, %q), want (%q, %q)", kind, foreign, tc.wantKind, tc.wantForeign)
 			}

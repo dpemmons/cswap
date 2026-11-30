@@ -191,6 +191,14 @@ func (m *Manager) setupPreamble(identifier string, shareHistory bool, mode setup
 	if aerr := m.ensureNotAPIKey(num, mail); aerr != nil {
 		return "", "", "", false, aerr
 	}
+	// A set-aside slot (DESIGN A29) holds another account's token. It is refused
+	// here, ahead of both the same-active fast path and bootstrap: bootstrap
+	// refreshes the stored credential unconditionally, which would rotate a
+	// lineage this slot does not own, and the session would run as somebody
+	// else. There is no override.
+	if msg := m.accounts.SetAsideRefusal(num); msg != "" {
+		return "", "", "", false, cerr.Session("%s", msg)
+	}
 
 	if preset := m.getenv("CLAUDE_CONFIG_DIR"); preset != "" {
 		// "current default account" is meaningless once CLAUDE_CONFIG_DIR is set

@@ -59,9 +59,9 @@ parallel.
 formats and `--json` schemas: a backup store, an export file, or a switch log
 written by either implementation is read by the other. The command grammar,
 exit codes, and lock protocol are identical. The macOS menu bar application is
-not part of cswap. The update mechanism, the `cswap env` command, and the
-at-limit markers are Go-only; where the Go binary and the Python reference
-diverge, the divergences are enumerated in [`docs/DESIGN.md`](docs/DESIGN.md)
+not part of cswap. The update mechanism, the `cswap env` and `cswap doctor`
+commands, and the at-limit markers are Go-only; where the Go binary and the
+Python reference diverge, the divergences are enumerated in [`docs/DESIGN.md`](docs/DESIGN.md)
 §6 and its Amendments.
 
 ## Installation
@@ -208,6 +208,9 @@ Markers, per line:
 - `(disabled)` — held out of auto-rotation by `cswap disable`.
 - `at limit: <windows>` — a relevant usage window is at or over its limit; the
   suffix names the limiting windows (for example `7d` or `Fable 5`).
+- `(set aside: holds <owner>'s token)` — `cswap doctor --fix` found this
+  account's stored credential belongs to another account. Nothing switches to
+  it or runs it until you log in as the account and run `cswap add --slot N`.
 
 The second line per account is usage. For an OAuth account with a healthy fetch
 it shows the 5-hour and 7-day percentages and reset times; `usage unavailable
@@ -237,6 +240,24 @@ alice@example.com
 The full-screen interactive dashboard is `cswap` with no arguments (also
 `cswap tui` and `cswap watch`). It shows the same accounts with live usage and
 refreshes on a timer.
+
+### Check that each login is the right account
+
+An account's email is only what was recorded when it was added. If Claude Code
+was logged in as one account while labelled as another, a later switch or add
+can save that token under the wrong account's name. `cswap doctor` finds tokens
+held under two names, asks Anthropic's profile endpoint who owns each token
+whose access token is unexpired, and reports any login that holds another
+account's token. It changes nothing. `cswap doctor --fix` relabels a mislabelled live login without
+touching its token, and sets aside each account holding another account's
+token, so nothing switches to it until the right login is added back.
+
+`cswap doctor` exits 0 when nothing needs attention and 4 when findings remain.
+On macOS, `--keychain` also looks for each account's own login among the ones
+Claude Code keeps per `CLAUDE_CONFIG_DIR`, and `--fix --keychain` writes an
+unambiguous one back into its account. Doctor refreshes no token unless given
+`--refresh`. The full contract is under `cswap doctor` in
+[`docs/reference.md`](docs/reference.md).
 
 ### Alias accounts
 

@@ -33,11 +33,18 @@ type AccountSnapshot struct {
 	Usage      usage.UsageEntry
 	Alias      string
 	Disabled   bool // held out of auto-rotation (still a valid explicit target)
-	// RotationEligible is store.RotationEligible's rule — Switchable && !Disabled,
-	// and false outright when the roster could not be read (see rotationEligible).
-	// The snapshot carries all three so no consumer has to re-derive or re-AND
-	// them (DESIGN A18); the two inputs are not otherwise recoverable from the
-	// conjunction. It is eligibility for AUTOMATIC selection only, and it does NOT
+	// SetAside reports the roster's setAside key (DESIGN A29): the slot's stored
+	// credential was verified to hold another account's token, so it is refused
+	// as a switch or run target and never fetched. Unlike Disabled it is NOT a
+	// valid explicit target. SetAsideOwner is the verified owner's email ("" when
+	// unrecorded); SetAsideMarker renders the two as the row marker.
+	SetAside      bool
+	SetAsideOwner string
+	// RotationEligible is store.RotationEligible's rule — Switchable && !Disabled
+	// && !SetAside, and false outright when the roster could not be read (see
+	// rotationEligible). The snapshot carries every input so no consumer has to
+	// re-derive or re-AND them (DESIGN A18); the inputs are not otherwise
+	// recoverable from the conjunction. It is eligibility for AUTOMATIC selection only, and it does NOT
 	// account for the auto-switch engine's transient quarantine (that lives in
 	// autoswitch_state.json): it is necessary but not sufficient for "the engine
 	// could pick this slot now". The per-reason skip warnings that distinguish
@@ -55,6 +62,17 @@ type AccountSnapshot struct {
 
 // DisplayTag returns the org tag for display: the org name, or "personal".
 func (a AccountSnapshot) DisplayTag() string { return displayTag(a.OrgName) }
+
+// SetAsideMarker is the "(set aside: holds <owner>'s token)" row marker, the
+// same words `cswap list` prints (store.SetAside.Marker), or "" when the slot is
+// not set aside. The TUI card and menu notes render it through here so the two
+// surfaces cannot word the state differently.
+func (a AccountSnapshot) SetAsideMarker() string {
+	if !a.SetAside {
+		return ""
+	}
+	return store.SetAside{OwnerEmail: a.SetAsideOwner}.Marker()
+}
 
 // AccountsSnapshot is the coherent one-pass view of every managed account (spec
 // models.py AccountsSnapshot). ActiveNumber is "" when there is no active
@@ -100,6 +118,7 @@ func snapshotOf(s *store.Store, infos []AccountInfo, entries map[string]usage.Us
 		atLimit, limiting := atLimitFor(entries[num].DecisionValue(), models)
 		switchable := s.AccountIsSwitchable(num)
 		disabled := recordDisabled(data, num)
+		setAside, isSetAside := store.SetAsideFromData(data, num)
 		accounts = append(accounts, AccountSnapshot{
 			Number:           num,
 			Email:            info.Email,
@@ -111,7 +130,9 @@ func snapshotOf(s *store.Store, infos []AccountInfo, entries map[string]usage.Us
 			Usage:            entries[num],
 			Alias:            info.Alias,
 			Disabled:         disabled,
-			RotationEligible: rotationEligible(data, switchable, disabled),
+			SetAside:         isSetAside,
+			SetAsideOwner:    setAside.OwnerEmail,
+			RotationEligible: rotationEligible(data, switchable, disabled, isSetAside),
 			AtLimit:          atLimit,
 			LimitingWindows:  limiting,
 		})
@@ -127,16 +148,17 @@ func snapshotOf(s *store.Store, infos []AccountInfo, entries map[string]usage.Us
 // one-pass snapshot already holds, so the field costs no second credential and
 // config read per account (DESIGN A19 names this the one inlined derivation).
 // Being a copy, it fails closed on the same input the owner does: data is the
-// ONLY source for the disabled half, so a nil roster carries no disabled
-// information at all — it is not "nothing is disabled" — and no slot is
-// eligible. The two halves do not come from one read (switchable is answered by
+// ONLY source for the disabled and set-aside halves, so a nil roster carries no
+// disabled information at all — it is not "nothing is disabled" — and no slot is
+// eligible. It carries the owner's set-aside clause too (DESIGN A29), so a slot
+// holding another account's token never reaches the Auto panel's ranking. The two halves do not come from one read (switchable is answered by
 // a per-account re-read inside store.AccountIsSwitchable, disabled from the one
 // roster in hand), and rows are already in hand from BuildAccountsInfo's earlier
 // read, so a nil roster here is reachable while the other half still answers
 // yes. ANDing a fresh answer with a blind one would rank a slot the user
 // deliberately held out of rotation.
-func rotationEligible(data *store.SequenceData, switchable, disabled bool) bool {
-	return data != nil && switchable && !disabled
+func rotationEligible(data *store.SequenceData, switchable, disabled, setAside bool) bool {
+	return data != nil && switchable && !disabled && !setAside
 }
 
 // UsageFetchStamps returns each managed slot's fetchedAt from the usage store — a

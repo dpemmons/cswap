@@ -263,7 +263,8 @@ func tokenPlaceholderEmail(isAPIKey bool, slot int) string {
 
 // addTokenRefreshInPlace is spec 01§6.5.
 func addTokenRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, email, credentials, config string, isAPIKey bool) error {
-	if _, present := recordAt(data, accountNum); !present {
+	rec, present := recordAt(data, accountNum)
+	if !present {
 		return cerr.Config("Existing account metadata for %s is inconsistent", email)
 	}
 	if err := s.WriteAccountCredentials(accountNum, email, credentials); err != nil {
@@ -273,6 +274,13 @@ func addTokenRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum
 		return err
 	}
 	clearDeadToken(s, accountNum, email, "")
+	// The record is kept, so a set-aside verdict is lifted explicitly (DESIGN
+	// A29): the token that just landed is the one the user chose to put here.
+	if clearSetAside(rec) {
+		if err := putRecord(data, accountNum, rec); err != nil {
+			return err
+		}
+	}
 	data.LastUpdated = timestamp(s)
 	if err := s.WriteSequence(data); err != nil {
 		return err

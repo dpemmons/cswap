@@ -356,7 +356,13 @@ func rejectLiveAPIKeyCapture(creds string) error {
 // A match does not say which side is wrong. The live pair may mix two logins,
 // or the stored slot may be the mislabelled one (an earlier release on macOS
 // stored the default login's token under every config-dir add), so the message
-// names both remedies.
+// names both remedies — except when the other record is set aside with a
+// verdict that already answers it: the profile endpoint verified exactly these
+// bytes (the verdict's fingerprint) as this label's own login
+// (setAsideNamesLabel), so the set-aside slot is the mislabelled side and the
+// live pair is consistent. That record is skipped, and keeps its verdict and
+// its bytes; it is the state doctor leaves after relabelling the live login
+// onto a slot it set aside while the old label's slot held the same login.
 func rejectTokenHeldElsewhere(s *store.Store, data *store.SequenceData, creds, email, orgUUID, skipSlot string) error {
 	key := oauthTokenKey(creds)
 	if key == "" {
@@ -374,6 +380,9 @@ func rejectTokenHeldElsewhere(s *store.Store, data *store.SequenceData, creds, e
 		}
 		otherEmail := rec.str("email")
 		if otherEmail == email && rec.str("organizationUuid") == orgUUID {
+			continue
+		}
+		if a, aside := store.SetAsideFromRecord(rec.vals); aside && setAsideNamesLabel(a, creds, email, orgUUID) {
 			continue
 		}
 		stored, err := s.ReadAccountCredentials(num, otherEmail)

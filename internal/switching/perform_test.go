@@ -147,3 +147,56 @@ func TestSwitchForeignCredentialPreserved(t *testing.T) {
 		t.Fatalf("switch did not activate account 2")
 	}
 }
+
+// TestSwitchPersonalAlienLoginPreserved: the live token resolves to a personal
+// (org-less) account whose email is neither the outgoing slot's label nor any
+// managed slot's. The switch must stash it and leave the outgoing backup alone,
+// not back it up into Account-1 under a@x.com (DESIGN A29; Python, and this
+// port before it, classified the org-less login "unresolved" and wrote it).
+func TestSwitchPersonalAlienLoginPreserved(t *testing.T) {
+	fake := &oauth.FakeClient{
+		ProfileFn: func(_ context.Context, accessToken string) *oauth.Identity {
+			if accessToken == "live-access" {
+				return &oauth.Identity{UUID: "uuid-ghost", Email: "ghost@x.com", OrgUUID: ""}
+			}
+			return nil
+		},
+	}
+	s := newTestStore(t, fake)
+
+	backup1 := oauthCreds("a1", "ref1")
+	backup2 := oauthCreds("b2", "ref2")
+	liveCreds := oauthCreds("live-access", "ref-live") // ghost's personal login
+	recs := map[string]json.RawMessage{
+		"1": record(map[string]any{"email": "a@x.com", "organizationUuid": "", "uuid": "uuid-1"}),
+		"2": record(map[string]any{"email": "b@x.com", "organizationUuid": "", "uuid": "uuid-2"}),
+	}
+	writeSeq(t, s, seqData(ptrInt(1), []int{1, 2}, recs))
+	seedBackup(t, s, "1", "a@x.com", backup1, "")
+	seedBackup(t, s, "2", "b@x.com", backup2, "")
+	seedLive(t, s, "a@x.com", "", liveCreds)
+
+	out, err := Switch(s, nil, true, nil, nil)
+	if err != nil {
+		t.Fatalf("Switch: %v", err)
+	}
+	warnings, _ := asMap(t, out)["warnings"].([]string)
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, "does not match a managed account") && strings.Contains(w, "not written into Account-1") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected the alien-login warning, got %v", warnings)
+	}
+	if got, _ := s.ReadAccountCredentials("1", "a@x.com"); got != backup1 {
+		t.Errorf("Account-1's backup was overwritten with ghost's personal login")
+	}
+	if stashed, _ := s.Creds.ListUnclaimed(); len(stashed) != 1 {
+		t.Errorf("unclaimed stash holds %d credentials, want ghost's login stashed once", len(stashed))
+	}
+	if got := readActiveCreds(t, s); got != backup2 {
+		t.Errorf("switch did not activate account 2")
+	}
+}

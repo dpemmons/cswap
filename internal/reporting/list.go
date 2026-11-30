@@ -87,6 +87,7 @@ func buildListPayload(s *store.Store, infos []AccountInfo, entries map[string]us
 				Disabled:        recordDisabled(data, num),
 				AtLimit:         atLimit,
 				LimitingWindows: limiting,
+				SetAside:        setAsideJSON(info.SetAside),
 			},
 		))
 	}
@@ -112,8 +113,24 @@ func buildListPayload(s *store.Store, infos []AccountInfo, entries map[string]us
 	return payload
 }
 
+// setAsideJSON is a set-aside verdict as the --list --json row's setAside object
+// (DESIGN A29), the roster's own key names; nil when the slot is not set aside.
+func setAsideJSON(a *store.SetAside) map[string]any {
+	if a == nil {
+		return nil
+	}
+	return map[string]any{
+		"reason":      a.Reason,
+		"ownerEmail":  a.OwnerEmail,
+		"ownerOrg":    a.OwnerOrg,
+		"fingerprint": a.Fingerprint,
+		"at":          a.At,
+		"via":         a.Via,
+	}
+}
+
 // renderAccounts prints the human account list to w (spec 02§11). Rows carry the
-// alias-first label, the org tag, and active/disabled markers; usage lines are
+// alias-first label, the org tag, and active/disabled/set-aside markers; usage lines are
 // indented 5 spaces; duplicate/lockstep warnings follow (unclaimed credentials
 // are deliberately not shown); then the running-instances block.
 func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries map[string]usage.UsageEntry, showTokenStatus bool) {
@@ -133,6 +150,9 @@ func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries ma
 		}
 		if recordDisabled(data, num) {
 			markers += " " + printer.Muted("(disabled)")
+		}
+		if info.SetAside != nil {
+			markers += " " + printer.Yellowed(info.SetAside.Marker())
 		}
 		if mk := atLimitMarker(entries[num].DecisionValue(), models); mk != "" {
 			markers += " " + mk

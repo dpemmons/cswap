@@ -4,7 +4,8 @@
 // Implements spec 02§13 (_build_accounts_info): the active account's credential
 // comes from Claude Code's live store (with the OAuth-Keychain-unavailable flag
 // captured for the static sentinel), every other slot reads its backup copy;
-// the org-field backfill runs first via SequenceMigrated.
+// the org-field backfill runs first via SequenceMigrated. Go-side, each row also
+// carries its setAside verdict and the derived shared-token flag (DESIGN A29).
 package reporting
 
 import (
@@ -58,6 +59,11 @@ func BuildAccountsInfo(s *store.Store) []AccountInfo {
 			creds, _ = s.ReadAccountCredentials(num, email)
 		}
 
+		var setAside *store.SetAside
+		if sa, ok := store.SetAsideFromData(data, num); ok {
+			setAside = &sa
+		}
+
 		infos = append(infos, AccountInfo{
 			Number:              n,
 			Email:               email,
@@ -67,7 +73,35 @@ func BuildAccountsInfo(s *store.Store) []AccountInfo {
 			Creds:               creds,
 			Alias:               alias,
 			KeychainUnavailable: keychainUnavailable,
+			SetAside:            setAside,
 		})
 	}
+	markSharedTokens(s, infos, activeNum)
 	return infos
+}
+
+// markSharedTokens sets SharedToken on every inactive row whose credential is
+// shared (store.SharedTokenSlots, DESIGN A29), from the credentials the rows
+// already carry: the active row's is the live login. Only when no row is active
+// is the live credential read once more, so an unmanaged or mislabelled live
+// login still counts as a holder.
+func markSharedTokens(s *store.Store, infos []AccountInfo, activeNum string) {
+	rows := make([]store.TokenHolder, 0, len(infos))
+	for _, info := range infos {
+		rows = append(rows, store.TokenHolder{
+			Num:   strconv.Itoa(info.Number),
+			Email: info.Email,
+			Org:   info.OrgUUID,
+			Creds: info.Creds,
+			Live:  info.IsActive,
+		})
+	}
+	live := ""
+	if activeNum == "" {
+		live, _, _ = s.Creds.ReadActive()
+	}
+	shared := store.SharedTokenSlots(rows, live)
+	for i := range infos {
+		infos[i].SharedToken = shared[strconv.Itoa(infos[i].Number)]
+	}
 }

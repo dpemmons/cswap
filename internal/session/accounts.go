@@ -36,6 +36,22 @@ type Accounts interface {
 	ReadAccountConfig(num, email string) (map[string]any, error)
 	// AccountKindFor returns "api_key" or "oauth" (default) for a slot.
 	AccountKindFor(num string) string
+	// SetAsideRefusal returns the refusal message for a slot carrying the
+	// roster's setAside key (its stored credential holds another account's
+	// token), or "" when the slot is not set aside. An additive Go-side method
+	// beyond the A2 freeze (DESIGN A29): run and env must refuse such a slot
+	// before bootstrap, which refreshes unconditionally. → store.SetAsideRefusal
+	// (promoted onto *core.Switcher).
+	SetAsideRefusal(num string) string
+	// HoldsSharedToken reports whether a slot is an INACTIVE slot whose stored
+	// credential the live login, or a slot under a different label, also holds
+	// (DESIGN A29's shared-token guard, derived and never persisted). Bootstrap
+	// refuses such a slot (one with a refresh token) before writing anything: a
+	// session on it would be a second holder of the lineage the other holder
+	// relies on, and its Claude Code would rotate it. Another additive Go-side
+	// method beyond the A2 freeze. → store.HoldsSharedToken (promoted onto
+	// *core.Switcher).
+	HoldsSharedToken(num string) bool
 	// CurrentAccountNumber returns the slot the live ~/.claude.json default
 	// login resolves to, or nil (unmanaged/no live login). Used by the
 	// same-account fast path.

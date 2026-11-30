@@ -43,6 +43,16 @@ func init() {
 // unavailable flag). It distinguishes USAGE_KEYCHAIN_UNAVAILABLE from
 // USAGE_NO_CREDENTIALS for that slot; it is meaningless (always false) for
 // inactive slots.
+//
+// SetAside is the slot's roster setAside verdict (DESIGN A29), nil when the key
+// is absent. It is read for every row, active included; what the active row may
+// NOT carry is the set-aside usage sentinel (staticUsageSentinel).
+//
+// SharedToken marks an INACTIVE slot whose credential the live login, or a slot
+// under a different label, also holds (store.SharedTokenSlots, DESIGN A29).
+// Derived on every BuildAccountsInfo, never persisted, and never true on the
+// active row. Such a slot carries the shared-token usage sentinel, so it is
+// never fetched and never refreshed.
 type AccountInfo struct {
 	Number              int
 	Email               string
@@ -52,6 +62,8 @@ type AccountInfo struct {
 	Creds               string
 	Alias               string
 	KeychainUnavailable bool
+	SetAside            *store.SetAside
+	SharedToken         bool
 }
 
 // FirstRunSetup, when non-nil, is invoked by ListAccounts in human mode when no

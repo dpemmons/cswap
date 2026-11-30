@@ -34,6 +34,8 @@ var sentinelNotes = map[string]string{
 	jsonout.UsageAPIKey:              "API key (no quota)",
 	jsonout.UsageKeychainUnavailable: "keychain unavailable — locked or in use; try again",
 	jsonout.UsageReloginRequired:     "re-login needed — refresh token dead; log in with Claude Code, then run: cswap add",
+	jsonout.UsageSetAside:            "set aside — holds another account's token; not fetched or switched to",
+	jsonout.UsageSharedToken:         "shared token — another login holds this token; not fetched or refreshed",
 }
 
 // usageEntryLines returns the styled usage lines (sans indent) for one account's
@@ -48,7 +50,10 @@ func usageEntryLines(entry usage.UsageEntry) []string {
 			note = entry.Sentinel
 		}
 		out := []string{printer.Dimmed(note)}
-		if ls := lastSeenNote(entry); ls != "" && entry.Sentinel != jsonout.UsageAPIKey {
+		// No "last seen" under an API key (no quota to have seen), a set-aside
+		// slot (the reading, if any, is another account's quota) or a
+		// shared-token slot (whose account the reading belongs to is unproven).
+		if ls := lastSeenNote(entry); ls != "" && !noLastSeen(entry.Sentinel) {
 			out = append(out, printer.Dimmed("└")+" "+printer.Muted(ls))
 		}
 		return out
@@ -204,4 +209,15 @@ func asFloat(v any) (float64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// noLastSeen reports whether a sentinel suppresses the "last seen" line under
+// it: an API key has no quota to have seen, and a set-aside or shared-token
+// slot's stored reading may be another account's quota (DESIGN A29).
+func noLastSeen(sentinel string) bool {
+	switch sentinel {
+	case jsonout.UsageAPIKey, jsonout.UsageSetAside, jsonout.UsageSharedToken:
+		return true
+	}
+	return false
 }

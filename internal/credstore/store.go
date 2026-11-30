@@ -58,6 +58,11 @@ type Store interface {
 	// file could not be read (Python's None outcome — callers map it to a
 	// CredentialReadError).
 	ReadActive() (value string, keychainUnavailable bool, err error)
+	// ReadActiveOAuthSources reads the active OAuth credential from the
+	// Keychain item and the plaintext file separately, so a caller can see a
+	// shadow file that disagrees with the Keychain winner (DESIGN A29). It never
+	// writes.
+	ReadActiveOAuthSources() (ActiveOAuthSources, error)
 	// WriteActive persists the active credential on a single auth axis: an OAuth
 	// blob clears any managed key and vice-versa.
 	WriteActive(creds string) error

@@ -27,6 +27,9 @@ const (
 	notFoundRC = 44
 	// timeout bounds every security spawn.
 	timeout = 5 * time.Second
+	// listTimeout bounds the one dump-keychain spawn List makes: it walks the
+	// whole login Keychain, so it gets a longer budget than a single-item call.
+	listTimeout = 30 * time.Second
 	// securityBin is the pinned absolute path to Apple's system binary.
 	securityBin = "/usr/bin/security"
 )
@@ -42,6 +45,10 @@ type KeychainClient interface {
 	Delete(service, account string) error
 	// Exists reports whether the item exists without decrypting it; never errors.
 	Exists(service, account string) bool
+	// List returns the attributes of every generic-password item in the login
+	// Keychain — service, account, created, modified — and never a secret
+	// (DESIGN A29: cswap doctor's scan for per-directory Claude Code logins).
+	List() ([]Item, error)
 }
 
 // KeychainError is a security invocation failure other than "not found". It is
@@ -118,6 +125,9 @@ type Security struct {
 	Timeout time.Duration
 	// Exec overrides the subprocess runner (default: real exec).
 	Exec execFunc
+	// LoginKeychain overrides the keychain file List dumps (default
+	// ~/Library/Keychains/login.keychain-db).
+	LoginKeychain string
 }
 
 func (s Security) bin() string {
@@ -137,11 +147,17 @@ func (s Security) budget() time.Duration {
 // call runs a security invocation, converting a start failure or timeout into a
 // KeychainError.
 func (s Security) call(argv []string, stdin string) (execResult, error) {
+	return s.callWithin(s.budget(), argv, stdin)
+}
+
+// callWithin is call with an explicit spawn budget. Every invocation, List's
+// included, goes through here and so through realExec's test-binary refusal.
+func (s Security) callWithin(budget time.Duration, argv []string, stdin string) (execResult, error) {
 	runner := s.Exec
 	if runner == nil {
 		runner = realExec
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.budget())
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	res, err := runner(ctx, argv, stdin)
 	// Classify by the command's actual outcome, mirroring Python's
@@ -152,7 +168,7 @@ func (s Security) call(argv []string, stdin string) (execResult, error) {
 	// deadline (nil err) is honored even if ctx has since expired.
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return execResult{}, keychainErrorf("security %s timed out after %s", commandName(argv), s.budget())
+			return execResult{}, keychainErrorf("security %s timed out after %s", commandName(argv), budget)
 		}
 		return execResult{}, err
 	}

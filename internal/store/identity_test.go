@@ -117,6 +117,46 @@ func TestFindAccountSlot_CompositeIdentity(t *testing.T) {
 	}
 }
 
+// TestFindAccountSlotsReturnsEveryMatch pins the all-matches lookup doctor's
+// relabel needs (DESIGN A29): two records under one composite identity are both
+// returned, in slot order, where FindAccountSlot stops at the first; the
+// composite key still separates the same email under another org.
+func TestFindAccountSlotsReturnsEveryMatch(t *testing.T) {
+	s := freshStore(t)
+	writeSequenceRaw(t, s, `{
+  "activeAccountNumber": 1,
+  "lastUpdated": "2026-07-17T09:00:00Z",
+  "sequence": [2, 10, 4],
+  "accounts": {
+    "10": {"email": "alice@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t"},
+    "2": {"email": "alice@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t"},
+    "4": {"email": "alice@example.com", "uuid": "", "organizationUuid": "org-x", "organizationName": "Acme", "added": "t"}
+  }
+}`)
+	data, _ := s.ReadSequence()
+	cases := []struct {
+		email, org string
+		want       []string
+	}{
+		{"alice@example.com", "", []string{"2", "10"}},
+		{"alice@example.com", "org-x", []string{"4"}},
+		{"alice@example.com", "nope", nil},
+		{"bob@example.com", "", nil},
+	}
+	for _, tc := range cases {
+		got := s.FindAccountSlots(data, tc.email, tc.org)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") || (got == nil) != (tc.want == nil) {
+			t.Errorf("FindAccountSlots(%s, %q) = %q, want %q", tc.email, tc.org, got, tc.want)
+		}
+	}
+	if got := s.FindAccountSlot(data, "alice@example.com", ""); got != "2" {
+		t.Errorf("FindAccountSlot = %q, want the first match 2", got)
+	}
+	if got := s.FindAccountSlots(nil, "alice@example.com", ""); got != nil {
+		t.Errorf("FindAccountSlots(nil roster) = %q, want nil", got)
+	}
+}
+
 func TestAccessors(t *testing.T) {
 	s := tableFixture(t)
 	if got := s.AccountEmail("2"); got != "alice@example.com" {
@@ -174,23 +214,30 @@ func TestApiKeyKindAndDisabled(t *testing.T) {
 }
 
 // TestRotationEligible pins the one rule every automatic-selection surface asks
-// through (DESIGN A18): switchable AND not disabled. Slot 3 is non-switchable
-// with no backups at all, slot 4 with a credential backup but no config (the
-// half-restored case), so both halves of AccountIsSwitchable are covered.
+// through (DESIGN A18): switchable AND not disabled AND not set aside (DESIGN
+// A29). Slot 3 is non-switchable with no backups at all, slot 4 with a
+// credential backup but no config (the half-restored case), so both halves of
+// AccountIsSwitchable are covered. Slot 5 is switchable and enabled but set
+// aside — its stored credential holds another account's token — so only the
+// set-aside clause keeps it out of the engine's candidates, the strategies and
+// the Auto panel; slot 6 carries a malformed `"setAside": true`, which fails
+// closed.
 func TestRotationEligible(t *testing.T) {
 	s := freshStore(t)
 	writeSequenceRaw(t, s, `{
   "activeAccountNumber": null,
   "lastUpdated": "t",
-  "sequence": [1, 2, 3, 4],
+  "sequence": [1, 2, 3, 4, 5, 6],
   "accounts": {
     "1": {"email": "on@x.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t"},
     "2": {"email": "off@x.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t", "disabled": true},
     "3": {"email": "bare@x.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t"},
-    "4": {"email": "half@x.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t", "disabled": true}
+    "4": {"email": "half@x.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t", "disabled": true},
+    "5": {"email": "aside@x.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t", "setAside": {"reason": "foreign-token", "ownerEmail": "owner@x.com", "ownerOrg": "", "fingerprint": "fp", "at": "t", "via": "profile"}},
+    "6": {"email": "odd@x.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "t", "setAside": true}
   }
 }`)
-	for _, tc := range []struct{ num, email string }{{"1", "on@x.com"}, {"2", "off@x.com"}} {
+	for _, tc := range []struct{ num, email string }{{"1", "on@x.com"}, {"2", "off@x.com"}, {"5", "aside@x.com"}, {"6", "odd@x.com"}} {
 		if err := s.Creds.WriteBackup(tc.num, tc.email, "c"); err != nil {
 			t.Fatal(err)
 		}
@@ -210,6 +257,8 @@ func TestRotationEligible(t *testing.T) {
 		{"2", false, "switchable + disabled"},
 		{"3", false, "non-switchable + enabled"},
 		{"4", false, "non-switchable + disabled"},
+		{"5", false, "switchable + enabled + set aside"},
+		{"6", false, "switchable + enabled + malformed setAside (fails closed)"},
 		{"9", false, "unknown slot"},
 	} {
 		if got := s.RotationEligible(data, tc.num); got != tc.want {
@@ -225,7 +274,7 @@ func TestRotationEligible(t *testing.T) {
 	// switchable half would still answer true off its own read (slot 1 has both
 	// backups), so an unguarded rule would report a slot rotation-eligible on no
 	// evidence, and would report the DISABLED slot 2 eligible too. Fail closed.
-	for _, num := range []string{"1", "2", "3", "9"} {
+	for _, num := range []string{"1", "2", "3", "5", "9"} {
 		if s.RotationEligible(nil, num) {
 			t.Errorf("RotationEligible(nil, %s) = true, want false (nil data proves nothing)", num)
 		}

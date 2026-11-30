@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/mappings"
+	"git.dpemmons.com/dpemmons/cswap/internal/ownership"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 	"git.dpemmons.com/dpemmons/cswap/internal/testutil"
 )
@@ -801,5 +802,22 @@ func TestAddTokenIntoARosterWithNoAccountsKey(t *testing.T) {
 				t.Error("config backup is missing for the recorded slot")
 			}
 		})
+	}
+}
+
+// TestTokenPlaceholderEmailIsRecognisedByOwnership pins the coupling between
+// add-token's default email and ownership.IsPlaceholderEmail (DESIGN A29): the
+// identity predicate reads a placeholder as no evidence about a token's owner,
+// so a change to the placeholder's shape that ownership no longer recognised
+// would turn every default add-token slot into a false "email differs".
+func TestTokenPlaceholderEmailIsRecognisedByOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		apiKey bool
+		slot   int
+	}{{false, 1}, {false, 37}, {true, 2}, {true, 140}} {
+		email := tokenPlaceholderEmail(tc.apiKey, tc.slot)
+		if !ownership.IsPlaceholderEmail(email) {
+			t.Errorf("ownership.IsPlaceholderEmail(%q) = false, want true", email)
+		}
 	}
 }

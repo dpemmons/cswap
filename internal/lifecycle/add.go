@@ -23,6 +23,11 @@
 // budget), and the occupancy it was answered against is re-validated inside the
 // lock: unchanged proceeds, vanished de-escalates to no displacement, and a
 // different occupant aborts with nothing changed.
+//
+// The one network call — the profile check of whose token the live login
+// carries (ownercheck.go, DESIGN A29) — is made before the confirmation and the
+// lock for the same reason, and its verdict is applied under the lock against
+// the credential re-read there, before the first write.
 package lifecycle
 
 import (
@@ -67,6 +72,11 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		return cerr.Config("Slot number must be >= 1")
 	}
 
+	// Whose token is live is asked of the server here, before any lock: a
+	// network round trip must not hold one. The verdict is applied under the
+	// lock, against the credential re-read there (ownercheck.go, DESIGN A29).
+	owner := profileLiveOwner(s)
+
 	// The confirmation, and only the confirmation, happens here — outside the
 	// lock the commit below holds.
 	confirmed, cancelled, err := confirmDisplacement(s, slot, assumeYes, email, orgUUID)
@@ -78,7 +88,7 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		// Refresh-in-place: no slot given and the identity is already managed.
 		if slot == nil {
 			if existing := s.FindAccountSlot(data, email, orgUUID); existing != "" {
-				return addRefreshInPlace(s, data, existing, email, orgUUID, alias, normAlias)
+				return addRefreshInPlace(s, data, existing, email, orgUUID, alias, normAlias, owner)
 			}
 		}
 
@@ -158,6 +168,33 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 			return err
 		}
 		accountUUID, cfgOrgUUID, cfgOrgName := parseOAuthConfig(configText)
+		// The token the server says is someone else's is refused here, after
+		// every read and before the first write: a displaced or migrated slot is
+		// still intact when this returns.
+		if err := owner.reject(creds, email, configText); err != nil {
+			return err
+		}
+		// A set-aside record — the slot itself, whether this identity's or a
+		// record it displaces, or the slot it migrates from — is not lifted by
+		// re-landing the credential its verdict was reached on (setaside.go).
+		// A displaced record goes with its verdict, so its check also lets the
+		// verdict's own owner take the slot with their token.
+		verified := owner.verifies(creds, email, configText)
+		if rec, present := recordAt(data, accountNum); present {
+			check := rejectSetAsideRelanding(rec, accountNum, creds, verified)
+			if displaceSlot != nil {
+				check = rejectSetAsideDisplacement(rec, accountNum, creds, email, orgUUID, verified)
+			}
+			if check != nil {
+				return check
+			}
+		}
+		if migrateFrom != "" {
+			rec, _ := recordAt(data, migrateFrom)
+			if err := rejectSetAsideRelanding(rec, migrateFrom, creds, verified); err != nil {
+				return err
+			}
+		}
 
 		// Destructive cleanup is now safe (new account data is in memory). Each
 		// branch mutates and commits the locked roster: the occupancy it was
@@ -352,7 +389,9 @@ func emitSlotOccupied(occ *displaceInfo) {
 
 // addRefreshInPlace is spec 01§5.1: the identity is already managed and no slot
 // was given, so refresh its stored credential/config in place.
-func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, email, orgUUID string, alias *string, normAlias string) error {
+// owner is the pre-lock profile verdict, checked against the credential read
+// here before anything is written.
+func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, email, orgUUID string, alias *string, normAlias string, owner liveOwner) error {
 	rec, _ := recordAt(data, accountNum)
 	matchedOrgName := ""
 	if rec != nil {
@@ -379,6 +418,12 @@ func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, ema
 	if err != nil {
 		return err
 	}
+	if err := owner.reject(creds, email, configText); err != nil {
+		return err
+	}
+	if err := rejectSetAsideRelanding(rec, accountNum, creds, owner.verifies(creds, email, configText)); err != nil {
+		return err
+	}
 
 	if err := s.WriteAccountCredentials(accountNum, email, creds); err != nil {
 		return err
@@ -390,6 +435,15 @@ func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, ema
 
 	if alias != nil {
 		rec.set("alias", normAlias)
+		if err := putRecord(data, accountNum, rec); err != nil {
+			return err
+		}
+	}
+	// A fresh credential landed in a record this path keeps — the verdict's
+	// own was refused above unless verified — so it lifts any set-aside
+	// verdict explicitly (DESIGN A29); the new-record path drops it by
+	// construction.
+	if clearSetAside(rec) {
 		if err := putRecord(data, accountNum, rec); err != nil {
 			return err
 		}

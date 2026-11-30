@@ -93,6 +93,18 @@ func (f *fakeKC) Exists(service, account string) bool {
 	return ok
 }
 
+// List reports every stored item's service and account (no credstore path
+// lists the Keychain; this satisfies the interface).
+func (f *fakeKC) List() ([]keychain.Item, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]keychain.Item, 0, len(f.m))
+	for k := range f.m {
+		out = append(out, keychain.Item{Service: k[0], Account: k[1]})
+	}
+	return out, nil
+}
+
 func (f *fakeKC) put(service, account, v string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -943,4 +955,168 @@ func TestActiveCredential_CustomConfigDirIgnoresDefaultKey_macOS(t *testing.T) {
 	if v, _ := kc.peek("Claude Code", user); !strings.Contains(v, "DEFAULTKEY") {
 		t.Errorf("default managed-key item = %q after an OAuth write for the dir, want it untouched", v)
 	}
+}
+
+// -- split-source live read (DESIGN A29, cswap doctor) -------------------------
+
+// On macOS Claude Code's Keychain item wins the live read, so a shadow
+// .credentials.json holding something else is invisible to ReadActive.
+// ReadActiveOAuthSources must return both halves, and its Winner must agree with
+// ReadActive.
+func TestReadActiveOAuthSources_SeesShadowFile_macOS(t *testing.T) {
+	testutil.Setenv(t, "HOME", t.TempDir())
+	testutil.Unsetenv(t, "CLAUDE_CONFIG_DIR")
+	kcVal := `{"claudeAiOauth":{"accessToken":"kc-login","refreshToken":"kc-rt"}}`
+	fileVal := `{"claudeAiOauth":{"accessToken":"file-login","refreshToken":"file-rt"}}`
+	kc := newFakeKC()
+	kc.put("Claude Code-credentials", keychain.AccountName(), kcVal)
+	if err := os.MkdirAll(filepath.Dir(paths.GetCredentialsPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, paths.GetCredentialsPath(), fileVal)
+	s := newStore(t, platform.MacOS, t.TempDir(), kc, nil)
+
+	src, err := s.ReadActiveOAuthSources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Keychain != kcVal || src.File != fileVal {
+		t.Fatalf("sources = {Keychain:%q File:%q}, want both halves", src.Keychain, src.File)
+	}
+	live, _, err := s.ReadActive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Winner() != live || live != kcVal {
+		t.Errorf("Winner = %q, ReadActive = %q, want both the Keychain item", src.Winner(), live)
+	}
+}
+
+// Off macOS there is no Keychain half: the file is the only source and the
+// winner, and the Keychain is never asked.
+func TestReadActiveOAuthSources_FileOnlyOffMacOS(t *testing.T) {
+	testutil.Setenv(t, "HOME", t.TempDir())
+	testutil.Unsetenv(t, "CLAUDE_CONFIG_DIR")
+	fileVal := `{"claudeAiOauth":{"accessToken":"file-login"}}`
+	if err := os.MkdirAll(filepath.Dir(paths.GetCredentialsPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, paths.GetCredentialsPath(), fileVal)
+	kc := newFakeKC()
+	s := newStore(t, platform.Linux, t.TempDir(), kc, nil)
+	src, err := s.ReadActiveOAuthSources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Keychain != "" || src.File != fileVal || src.Winner() != fileVal {
+		t.Errorf("sources = %+v, want the file alone", src)
+	}
+	if kc.getCalls != 0 {
+		t.Errorf("Keychain read %d time(s) off macOS, want 0", kc.getCalls)
+	}
+}
+
+// A Keychain item that could not be read is not an absent one. Both ways it
+// goes unread on macOS — every bounded attempt raising, and the Keychain
+// already known unusable this process — set KeychainFailed, as ReadActive's
+// keychainUnavailable is set, and Winner then falls to the file (doctor must
+// not take that for the live login: DESIGN A29). A genuinely absent item
+// (rc-44, found=false) does not set it.
+func TestReadActiveOAuthSources_KeychainFailedIsReported_macOS(t *testing.T) {
+	fileVal := `{"claudeAiOauth":{"accessToken":"file-login","refreshToken":"file-rt"}}`
+	seed := func(t *testing.T) {
+		t.Helper()
+		testutil.Setenv(t, "HOME", t.TempDir())
+		testutil.Unsetenv(t, "CLAUDE_CONFIG_DIR")
+		if err := os.MkdirAll(filepath.Dir(paths.GetCredentialsPath()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, paths.GetCredentialsPath(), fileVal)
+	}
+	clk := testutil.FixedClock(t, "2026-11-29T12:00:00Z")
+
+	t.Run("every attempt raises", func(t *testing.T) {
+		seed(t)
+		kc := newFakeKC()
+		kc.failGet = true
+		s := newStore(t, platform.MacOS, t.TempDir(), kc, clk)
+		src, err := s.ReadActiveOAuthSources()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !src.KeychainFailed || src.Keychain != "" || src.File != fileVal {
+			t.Errorf("sources = {Keychain:%q KeychainFailed:%v File:%q}, want a failed Keychain beside the file", src.Keychain, src.KeychainFailed, src.File)
+		}
+	})
+	t.Run("already known unusable this process", func(t *testing.T) {
+		seed(t)
+		kc := newFakeKC()
+		kc.failGet = true
+		s := newStore(t, platform.MacOS, t.TempDir(), kc, clk)
+		_, _, _ = s.ReadActive() // flips the usability cache to unusable
+		calls := kc.getCalls
+		src, err := s.ReadActiveOAuthSources()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kc.getCalls != calls {
+			t.Fatalf("Keychain asked again (%d calls) while known unusable", kc.getCalls-calls)
+		}
+		if !src.KeychainFailed {
+			t.Errorf("KeychainFailed = false with the Keychain known unusable, want true (ReadActive's keychainUnavailable)")
+		}
+	})
+	t.Run("item absent", func(t *testing.T) {
+		seed(t)
+		s := newStore(t, platform.MacOS, t.TempDir(), newFakeKC(), clk)
+		src, err := s.ReadActiveOAuthSources()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if src.KeychainFailed || src.Winner() != fileVal {
+			t.Errorf("sources = %+v, want the file as the winner and no failure", src)
+		}
+	})
+}
+
+// A present but unreadable shadow .credentials.json beside a readable Keychain
+// item is not a failed read: the item is the live credential, as ReadActive
+// returns it without opening the file. The error is FileErr, not the call's.
+// With no Keychain item the file is the login, and its read error stays fatal.
+// (A directory at the path is the unreadable file: it fails as root too.)
+func TestReadActiveOAuthSources_UnreadableShadowFile_macOS(t *testing.T) {
+	kcVal := `{"claudeAiOauth":{"accessToken":"kc-login","refreshToken":"kc-rt"}}`
+	seed := func(t *testing.T) {
+		t.Helper()
+		testutil.Setenv(t, "HOME", t.TempDir())
+		testutil.Unsetenv(t, "CLAUDE_CONFIG_DIR")
+		if err := os.MkdirAll(paths.GetCredentialsPath(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("beside a Keychain item", func(t *testing.T) {
+		seed(t)
+		kc := newFakeKC()
+		kc.put("Claude Code-credentials", keychain.AccountName(), kcVal)
+		s := newStore(t, platform.MacOS, t.TempDir(), kc, nil)
+		src, err := s.ReadActiveOAuthSources()
+		if err != nil {
+			t.Fatalf("ReadActiveOAuthSources: %v, want nil: the Keychain item was read", err)
+		}
+		if src.Winner() != kcVal || src.FileErr == nil || src.File != "" {
+			t.Errorf("sources = {Winner:%q File:%q FileErr:%v}, want the Keychain item and the file's error", src.Winner(), src.File, src.FileErr)
+		}
+		live, _, err := s.ReadActive()
+		if err != nil || live != kcVal {
+			t.Errorf("ReadActive = (%q, %v), want the Keychain item", live, err)
+		}
+	})
+	t.Run("with no Keychain item", func(t *testing.T) {
+		seed(t)
+		s := newStore(t, platform.MacOS, t.TempDir(), newFakeKC(), nil)
+		if _, err := s.ReadActiveOAuthSources(); err == nil {
+			t.Error("err = nil, want the file's read error: with no Keychain item the file is the login")
+		}
+	})
 }

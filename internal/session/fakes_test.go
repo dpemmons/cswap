@@ -20,6 +20,11 @@ type fakeAccount struct {
 	creds                 string
 	config                map[string]any
 	readCredsErr          error
+	// setAsideMsg is what SetAsideRefusal returns for the slot ("" = not set
+	// aside).
+	setAsideMsg string
+	// sharedToken is what HoldsSharedToken returns for the slot.
+	sharedToken bool
 }
 
 // fakeAccounts is an in-memory Accounts (DESIGN A2) for tests.
@@ -112,6 +117,20 @@ func (f *fakeAccounts) AccountKindFor(num string) string {
 		return a.kind
 	}
 	return "oauth"
+}
+
+func (f *fakeAccounts) SetAsideRefusal(num string) string {
+	if a := f.accounts[num]; a != nil {
+		return a.setAsideMsg
+	}
+	return ""
+}
+
+func (f *fakeAccounts) HoldsSharedToken(num string) bool {
+	if a := f.accounts[num]; a != nil {
+		return a.sharedToken
+	}
+	return false
 }
 
 func (f *fakeAccounts) CurrentAccountNumber() *string { return f.current }

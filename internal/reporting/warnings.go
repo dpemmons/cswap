@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
+	"git.dpemmons.com/dpemmons/cswap/internal/ownership"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 	"git.dpemmons.com/dpemmons/cswap/internal/usage"
 )
@@ -21,23 +21,44 @@ import (
 // as the same account (spec 02§13). Two offline signals: an identical credential
 // fingerprint across two slots, or the same non-empty uuid+org recorded for two
 // slots (empty uuids — add-token placeholders — never match each other).
+//
+// The fingerprint signal is ownership.Groups, the grouping doctor uses (DESIGN
+// A29), and it fires for every Duplicate group whatever its labels say: a
+// same-label duplicate (one slot's backup overwritten by its own account) is as
+// much a duplicate as a shared token, which doctor reports separately. Each
+// later member of a group is paired with the group's first, in row order, so
+// the warnings read exactly as the single-pass map they replace produced.
 func duplicateAccountWarnings(s *store.Store, infos []AccountInfo) []string {
 	data, _ := s.ReadSequence()
-	byFP := map[string]string{}
+	members := make([]ownership.Member, len(infos))
+	for i, info := range infos {
+		members[i] = ownership.Member{
+			Key:   strconv.Itoa(info.Number),
+			Email: info.Email,
+			Org:   info.OrgUUID,
+			Creds: info.Creds,
+		}
+	}
+	// firstHolder[i] is the slot that row i duplicates — its group's first
+	// member — set only for a group's later members.
+	firstHolder := map[int]string{}
+	for _, g := range ownership.Groups(members) {
+		if !g.Duplicate() {
+			continue
+		}
+		for _, idx := range g.Indices[1:] {
+			firstHolder[idx] = g.Members[0].Key
+		}
+	}
+
 	byIdentity := map[string]string{}
 	var out []string
-	for _, info := range infos {
+	for i, info := range infos {
 		snum := strconv.Itoa(info.Number)
-		if info.Creds != "" {
-			if fp := oauth.CredentialFingerprint(info.Creds); fp != nil {
-				if other, ok := byFP[*fp]; ok {
-					out = append(out, "Account-"+other+" and Account-"+snum+
-						" hold the same credential ("+info.Email+") — one slot's backup was "+
-						"overwritten. Log in with the missing account and re-add it: cswap add --slot N")
-				} else {
-					byFP[*fp] = snum
-				}
-			}
+		if other, ok := firstHolder[i]; ok {
+			out = append(out, "Account-"+other+" and Account-"+snum+
+				" hold the same credential ("+info.Email+") — one slot's backup was "+
+				"overwritten. Log in with the missing account and re-add it: cswap add --slot N")
 		}
 		rec, _ := recordFor(data, snum)
 		uuid := strings.TrimSpace(recStr(rec, "uuid"))

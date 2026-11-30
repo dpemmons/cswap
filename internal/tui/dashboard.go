@@ -102,9 +102,11 @@ func accountName(acc reporting.AccountSnapshot) string {
 
 // stateNotes are the markers an account row carries after its label, in the
 // account card's order and colours (accountCardText): active first, then
-// disabled. The remove list needs both — removing the account you are signed in
-// to and removing one you deliberately held out of rotation are different acts,
-// and neither is legible from the identity alone (Go-side deviation, DESIGN A21).
+// disabled, then set aside. The remove list needs them all — removing the
+// account you are signed in to, one you deliberately held out of rotation, and
+// one whose stored credential holds somebody else's token are different acts,
+// and none is legible from the identity alone (Go-side deviation, DESIGN A21;
+// set aside, DESIGN A29).
 func stateNotes(acc reporting.AccountSnapshot) []menuNote {
 	var notes []menuNote
 	if acc.IsActive {
@@ -112,6 +114,9 @@ func stateNotes(acc reporting.AccountSnapshot) []menuNote {
 	}
 	if acc.Disabled {
 		notes = append(notes, menuNote{"   (disabled)", segStyle{Fg: colSevWarn}})
+	}
+	if mk := acc.SetAsideMarker(); mk != "" {
+		notes = append(notes, menuNote{"   " + mk, segStyle{Fg: colSevWarn}})
 	}
 	return notes
 }

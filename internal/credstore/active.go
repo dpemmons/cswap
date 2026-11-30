@@ -4,7 +4,8 @@
 // every other platform uses the plaintext .credentials.json / primaryApiKey.
 //
 // Implements spec 03§5.4–5.6 (reading/writing the active credential and the
-// key-scoped ~/.claude.json RMW), delegating the file I/O to internal/ccfile.
+// key-scoped ~/.claude.json RMW), delegating the file I/O to internal/ccfile,
+// plus the split-source OAuth read cswap doctor uses (DESIGN A29).
 
 package credstore
 
@@ -86,6 +87,78 @@ func (s *FileKeychainStore) ReadActive() (string, bool, error) {
 		return key, false, nil
 	}
 	return "", keychainFailed, nil
+}
+
+// ActiveOAuthSources is the live OAuth credential as each of Claude Code's two
+// stores holds it, read separately (DESIGN A29, cswap doctor). ReadActive
+// returns only the winner — the Keychain item on macOS while it is usable, else
+// the plaintext file — so a shadow .credentials.json that has drifted from the
+// Keychain item is invisible through it. Doctor reads both to report that drift.
+type ActiveOAuthSources struct {
+	// Keychain is the active OAuth Keychain item ("" when absent, when every
+	// bounded attempt failed, or off macOS / with the Keychain unusable).
+	Keychain string
+	// KeychainFailed reports, on macOS, that the item could not be read: every
+	// bounded attempt raised, or the Keychain was already known unusable this
+	// process (ReadActive's keychainUnavailable). Keychain is then "" without
+	// meaning the item is absent, and File is not the login Claude Code reads.
+	KeychainFailed bool
+	// File is the plaintext .credentials.json text, verbatim ("" when absent,
+	// blank or unreadable).
+	File string
+	// FileErr is the error reading a present .credentials.json, set only when
+	// the Keychain item was read: the item is then the live credential, and
+	// the shadow file's drift could not be checked. With no Keychain item the
+	// error is ReadActiveOAuthSources' own.
+	FileErr error
+}
+
+// Winner is the OAuth credential ReadActive would return: the Keychain item
+// when present, else the file ("" when neither holds one).
+func (a ActiveOAuthSources) Winner() string {
+	if a.Keychain != "" {
+		return a.Keychain
+	}
+	if strings.TrimSpace(a.File) != "" {
+		return a.File
+	}
+	return ""
+}
+
+// ReadActiveOAuthSources reads the active OAuth credential from the Keychain
+// item and the plaintext file independently (see ActiveOAuthSources). The
+// Keychain half is ReadActive's own step 1 — same service (activeOAuthService,
+// so a custom CLAUDE_CONFIG_DIR reads that dir's hashed item), same bounded
+// retry, and KeychainFailed set exactly where ReadActive would flag the
+// Keychain unavailable — and the file half its step 2, read whether or not the
+// Keychain answered. A present-but-unreadable file returns a non-nil error only
+// when the Keychain gave no credential, which is exactly when ReadActive fails
+// on it too; beside a Keychain item it is FileErr, since the item is the live
+// credential and the file only its shadow. The managed API key is not read: it
+// has no OAuth identity to verify.
+func (s *FileKeychainStore) ReadActiveOAuthSources() (ActiveOAuthSources, error) {
+	var out ActiveOAuthSources
+	if s.useKeychain() {
+		out.Keychain, out.KeychainFailed = s.readActiveOAuthKeychain()
+	} else if s.macOS() {
+		// Keychain already known unusable this process: the item was not
+		// read, which is not the same as there being none (ReadActive).
+		out.KeychainFailed = true
+	}
+	raw, existsFile, rerr := ccfile.ReadCredentialsFile()
+	if rerr != nil {
+		if out.Keychain != "" {
+			s.log.Warningf("Could not read the shadow credentials file: %v", rerr)
+			out.FileErr = rerr
+			return out, nil
+		}
+		s.log.Errorf("Failed to read credentials file: %v", rerr)
+		return out, rerr
+	}
+	if existsFile && strings.TrimSpace(raw) != "" {
+		out.File = raw
+	}
+	return out, nil
 }
 
 // readActiveOAuthKeychain reads the active OAuth Keychain item with a bounded

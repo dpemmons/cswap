@@ -183,6 +183,11 @@ func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float6
 		// state worth surfacing (Go-side deviation, DESIGN A18).
 		t.addFg("   (disabled)", colSevWarn)
 	}
+	if mk := acc.SetAsideMarker(); mk != "" {
+		// Warning color like disabled, but a stronger state: a set-aside slot is
+		// refused even as an explicit target (DESIGN A29).
+		t.addFg("   "+mk, colSevWarn)
+	}
 	if acc.AtLimit {
 		t.add("   at limit: "+strings.Join(acc.LimitingWindows, ", "), segStyle{Fg: colSevCrit})
 	}
@@ -199,7 +204,7 @@ func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float6
 			marker = "·"
 		}
 		t.add(marker+" "+sentinelLabel(acc.Usage.Sentinel), st)
-		if acc.Usage.Sentinel != apiKeySentinel {
+		if acc.Usage.Sentinel != apiKeySentinel && acc.Usage.Sentinel != setAsideSentinel && acc.Usage.Sentinel != sharedTokenSentinel {
 			if ls := lastSeenNote(acc.Usage); ls != "" {
 				t.addPlain("\n    ")
 				t.addFg("└ "+ls, colMuted)

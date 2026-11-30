@@ -54,7 +54,9 @@ func CollectUsageEntries(s *store.Store, infos []AccountInfo, fetch map[string]b
 // a fresh reading, a parked poll plan or a failure backoff does not stop them;
 // every other account follows fetch exactly as before. Sentinel slots (dead
 // token, no credentials, an owned expired token, an API key) are never fetched,
-// forced or not: there is nothing a fetch could learn.
+// forced or not: there is nothing a fetch could learn — and an inactive
+// set-aside slot holds another account's token, and an inactive shared-token
+// slot one another holder relies on, which no fetch may touch.
 func collectUsageEntries(s *store.Store, infos []AccountInfo, fetch, force map[string]bool) map[string]usage.UsageEntry {
 	st := s.Usage
 	identities := make(map[string]usage.Identity, len(infos))
@@ -182,7 +184,27 @@ func UsageByAccount(s *store.Store) map[string]any {
 // staticUsageSentinel returns the sentinel state derivable without a network
 // call, or "" (spec 02§13 _static_usage_sentinel). Re-derived every pass so it
 // never outlives the condition that produced it.
+//
+// A set-aside slot (DESIGN A29) holds another account's token: fetching it
+// would record that account's quota under this label, and a refresh inside the
+// fetch would rotate a lineage this slot does not own. It is sentinelled, and
+// sentinel slots are never fetched. The sentinel is NEVER put on the ACTIVE
+// row: the engine reads a sentinel on the current account as nil headroom and
+// fails over ungated (autoswitch/tick.go), and the active row's usage comes
+// from the live login, not from the stored backup the verdict is about.
+//
+// A shared-token slot (DESIGN A29) holds a credential the live login or a
+// differently-labelled slot also holds: a refresh inside its fetch would rotate
+// that lineage out from under the other holder. It is sentinelled the same way.
+// The flag is derived inactive-only (store.SharedTokenSlots), which is where
+// the never-the-active-row rule for it lives.
 func staticUsageSentinel(s *store.Store, info AccountInfo) string {
+	if info.SetAside != nil && !info.IsActive {
+		return jsonout.UsageSetAside
+	}
+	if info.SharedToken {
+		return jsonout.UsageSharedToken
+	}
 	if credstore.LooksLikeAPIKey(info.Creds) {
 		return jsonout.UsageAPIKey
 	}

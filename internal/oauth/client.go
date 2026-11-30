@@ -2,7 +2,8 @@
 //
 // Implements spec 04§1.8 (try_refresh_oauth_credentials), 04§1.9 (refresh error
 // classification), 04§1.10 (_parse_token_account), 04§1.12 (fetch_oauth_profile),
-// 04§1.15 (request_usage_data). Two hosts: refresh -> platform.claude.com,
+// 04§1.15 (request_usage_data); ProfileDetailed (profile.go, DESIGN A29) is
+// the classified profile call. Two hosts: refresh -> platform.claude.com,
 // profile/usage -> api.anthropic.com. Timeouts: refresh 10s, profile/usage 5s.
 
 package oauth
@@ -52,6 +53,8 @@ type UsageOutcome struct {
 type Client interface {
 	Refresh(ctx context.Context, creds string) RefreshOutcome
 	Profile(ctx context.Context, accessToken string) *Identity
+	// ProfileDetailed is Profile with every outcome classified (DESIGN A29).
+	ProfileDetailed(ctx context.Context, accessToken string) ProfileResult
 	Usage(ctx context.Context, accessToken string) (raw map[string]any, err error)
 }
 
@@ -175,58 +178,18 @@ func (c *HTTPClient) Refresh(ctx context.Context, creds string) RefreshOutcome {
 // Profile resolves an access token to its account identity, or nil on any
 // failure (04§1.12). A 401 fails open with a WARNING; other errors log at DEBUG.
 // Must not be called while any credential/config lock is held.
+//
+// It is ProfileDetailed with the classification collapsed: the request, the
+// parse and the nil-on-failure contract are unchanged, and the 401 WARNING is
+// emitted here, not in ProfileDetailed, because it describes this fail-open
+// path.
 func (c *HTTPClient) Profile(ctx context.Context, accessToken string) *Identity {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.ProfileURL, nil)
-	if err != nil {
-		debugf("OAuth profile fetch failed: %v", err)
-		return nil
+	res := c.ProfileDetailed(ctx, accessToken)
+	if res.Status == ProfileUnauthorized {
+		warningf("OAuth profile returned 401 while resolving credential " +
+			"ownership; proceeding without identity (pre-fix behavior).")
 	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		debugf("OAuth profile fetch failed: %v", err)
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		if resp.StatusCode == 401 {
-			warningf("OAuth profile returned 401 while resolving credential " +
-				"ownership; proceeding without identity (pre-fix behavior).")
-		} else {
-			debugf("OAuth profile fetch failed: HTTP %d", resp.StatusCode)
-		}
-		return nil
-	}
-	data, ok := decodeResponseMap(resp.Body)
-	if !ok {
-		debugf("OAuth profile fetch failed: undecodable response")
-		return nil
-	}
-	account, ok := data["account"].(map[string]any)
-	if !ok {
-		debugf("OAuth profile response missing account object")
-		return nil
-	}
-	uuid, ok := account["uuid"].(string)
-	if !ok || strings.TrimSpace(uuid) == "" {
-		debugf("OAuth profile response missing account.uuid")
-		return nil
-	}
-	id := &Identity{UUID: strings.TrimSpace(uuid)}
-	if email, ok := account["email"].(string); ok {
-		id.Email = email
-	}
-	if org, ok := data["organization"].(map[string]any); ok {
-		if ou, ok := org["uuid"].(string); ok {
-			id.OrgUUID = ou
-		}
-	}
-	return id
+	return res.Identity()
 }
 
 // Usage fetches raw utilization data (04§1.15). Returns an *HTTPError for a
@@ -307,11 +270,14 @@ func parseTokenAccount(resp map[string]any) *Identity {
 
 // FakeClient is an in-memory Client for tests and downstream fakes. Unset
 // function fields fall back to benign defaults (Refresh -> transient,
-// Profile -> nil, Usage -> empty success).
+// Profile -> nil, Usage -> empty success). ProfileDetailed falls back to
+// ProfileFn: a non-nil identity is ProfileOK, nil is ProfileTransient (a nil
+// from an older fake never says why, so it is never read as an answer).
 type FakeClient struct {
-	RefreshFn func(ctx context.Context, creds string) RefreshOutcome
-	ProfileFn func(ctx context.Context, accessToken string) *Identity
-	UsageFn   func(ctx context.Context, accessToken string) (map[string]any, error)
+	RefreshFn         func(ctx context.Context, creds string) RefreshOutcome
+	ProfileFn         func(ctx context.Context, accessToken string) *Identity
+	ProfileDetailedFn func(ctx context.Context, accessToken string) ProfileResult
+	UsageFn           func(ctx context.Context, accessToken string) (map[string]any, error)
 }
 
 // Refresh implements Client.
@@ -328,6 +294,20 @@ func (f *FakeClient) Profile(ctx context.Context, accessToken string) *Identity 
 		return f.ProfileFn(ctx, accessToken)
 	}
 	return nil
+}
+
+// ProfileDetailed implements Client. Without ProfileDetailedFn it derives the
+// result from Profile, so fakes written before it existed keep compiling and
+// answer consistently.
+func (f *FakeClient) ProfileDetailed(ctx context.Context, accessToken string) ProfileResult {
+	if f.ProfileDetailedFn != nil {
+		return f.ProfileDetailedFn(ctx, accessToken)
+	}
+	id := f.Profile(ctx, accessToken)
+	if id == nil {
+		return ProfileResult{Status: ProfileTransient}
+	}
+	return ProfileResult{Status: ProfileOK, AccountUUID: id.UUID, Email: id.Email, OrgUUID: id.OrgUUID}
 }
 
 // Usage implements Client.

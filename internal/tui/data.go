@@ -23,6 +23,16 @@ import (
 // (API-key accounts have no quota to have seen) (09§5.4).
 const apiKeySentinel = jsonout.UsageAPIKey
 
+// setAsideSentinel is the inactive set-aside slot's sentinel (DESIGN A29). Like
+// the API key it shows no "last seen" line: whatever reading the slot has is
+// another account's quota.
+const setAsideSentinel = jsonout.UsageSetAside
+
+// sharedTokenSentinel is the inactive shared-token slot's sentinel (DESIGN
+// A29). It shows no "last seen" line either: the token is held under another
+// label too, so whose quota the stored reading is was never proven.
+const sharedTokenSentinel = jsonout.UsageSharedToken
+
 // serveTTLS silences the age note while data is current by design (09§6.3,
 // matches usage_store.SERVE_TTL_S).
 const serveTTLS = usage.ServeTTLS
@@ -48,6 +58,8 @@ var sentinelNotes = map[string]string{
 	jsonout.UsageAPIKey:              "API key (no quota)",
 	jsonout.UsageKeychainUnavailable: "keychain unavailable — locked or in use; try again",
 	jsonout.UsageReloginRequired:     "re-login needed — refresh token dead; log in with Claude Code, then run: cswap add",
+	jsonout.UsageSetAside:            "set aside — holds another account's token; not fetched or switched to",
+	jsonout.UsageSharedToken:         "shared token — another login holds this token; not fetched or refreshed",
 }
 
 // sentinelLabel returns the human note for a sentinel state (09§6.3).

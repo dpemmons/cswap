@@ -146,9 +146,11 @@ func TestBurnLogSurvivesOtherWriters(t *testing.T) {
 	_, dir := storeAt(t, t0)
 	recordAt(t, dir, t0, "1", 40, true, "max")
 	recordAt(t, dir, t0+25*60, "1", 45, true, "max")
+	recordAt(t, dir, t0+25*60, "2", 10, false, "max") // a row for DropReading to drop
 	ids := map[string]Identity{"1": {Email: "1@x.com"}}
 	s := NewStore(dir, fakeAt(t0+30*60))
 	steps := map[string]func() error{
+		"DropReading":    func() error { return s.DropReading([]string{"2"}) },
 		"Reserve":        func() error { _, err := s.Reserve([]string{"1"}, ids, false); return err },
 		"ReserveForced":  func() error { _, err := s.ReserveForced([]string{"1"}, ids); return err },
 		"Claim":          func() error { return s.Claim([]string{"1"}, ids) },

@@ -7,6 +7,11 @@
 // in a write-only safety copy and never write it into a slot (foreign / alien).
 // The oracle is strictly advisory — "unresolved" falls back to the exact pre-fix
 // backup, so endpoint state never decides whether a switch completes.
+//
+// One deliberate deviation from Python (DESIGN A29): a resolved login whose
+// email differs from the outgoing slot's label and matches no managed slot is
+// "alien" whatever its organization, so a personal account's token is stashed
+// instead of being backed up into the outgoing slot under the wrong name.
 package switching
 
 import (
@@ -15,6 +20,7 @@ import (
 	"strings"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
+	"git.dpemmons.com/dpemmons/cswap/internal/ownership"
 	"git.dpemmons.com/dpemmons/cswap/internal/paths"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 )
@@ -86,10 +92,17 @@ func classifyOutgoing(s *store.Store, currentAccount, currentEmail, originalCred
 		return "own-rotated", ""
 	}
 	if slot == "" {
-		// 6. A positive "alien" needs a structurally complete identity (email +
-		//    organization) matching nothing. A partial one is indistinguishable
-		//    from schema drift and must fail open.
-		if rEmail != "" && orgPresent(prov.Resolved) {
+		// 6. A positive "alien" needs a resolved email matching nothing, plus
+		//    one more piece of evidence that it is not the outgoing account:
+		//    an organization (the structurally complete identity spec 02§9
+		//    asks for), or an email that differs from the outgoing slot's
+		//    label. The second clause is a deliberate deviation from Python
+		//    (DESIGN A29): Python fails a personal (org-less) login open, and
+		//    "unresolved" then writes another account's token into the
+		//    outgoing slot under its name. A partial identity with neither
+		//    piece of evidence is still indistinguishable from schema drift and
+		//    fails open.
+		if rEmail != "" && (orgPresent(prov.Resolved) || labelNamesSomeoneElse(currentEmail, rEmail)) {
 			return "alien", ""
 		}
 		return "unresolved", ""
@@ -112,12 +125,27 @@ func classifyOutgoing(s *store.Store, currentAccount, currentEmail, originalCred
 // orgPresent reports whether the resolved identity carries an organization,
 // standing in for Python's `resolved.get("organizationUuid") is not None`. The
 // projection collapses Python's None and "" into "", so a personal login (org
-// None → "") reads as absent — which matches Python's None case falling through
-// to "unresolved". (A profile literally returning an empty-string org — never
-// observed — would be "alien" in Python but "unresolved" here; a documented,
-// unreachable edge.)
+// None → "") reads as absent — Python's None case. Python lets that fall through
+// to "unresolved"; step 6 here also accepts a label email that differs as the
+// missing evidence (DESIGN A29), so only a personal login whose email the
+// outgoing label does not contradict still fails open. (A profile literally
+// returning an empty-string org — never observed — would be "alien" in Python
+// and reads as absent here; a documented, unreachable edge.)
 func orgPresent(id *oauth.Identity) bool {
 	return id != nil && id.OrgUUID != ""
+}
+
+// labelNamesSomeoneElse reports whether the outgoing slot's label email is
+// positive evidence against the resolved owner: ownership.Match on the emails
+// alone, so the comparison is case-folded and a blank or add-token placeholder
+// label (which names a slot, not an account) is no evidence. The uuids are left
+// out on purpose: a uuid match with compatible orgs was already answered as
+// own-rotated in step 4, and one with conflicting orgs is another account.
+func labelNamesSomeoneElse(labelEmail, resolvedEmail string) bool {
+	return ownership.Match(
+		ownership.Identity{Email: labelEmail},
+		ownership.Identity{Email: resolvedEmail},
+	).Verdict == ownership.Mismatched
 }
 
 // sortedAccountKeys returns the sequence-ordered slot keys for a deterministic

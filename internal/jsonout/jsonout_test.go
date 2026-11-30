@@ -32,6 +32,8 @@ func TestUsageFieldsMapping(t *testing.T) {
 		{UsageAPIKey, "api_key", true},
 		{UsageKeychainUnavailable, "keychain_unavailable", true},
 		{UsageReloginRequired, "relogin_required", true},
+		{UsageSetAside, "set_aside", true},
+		{UsageSharedToken, "shared_token", true},
 		{UsageNoCredentials, "no_credentials", true},
 		{"some other string", "no_credentials", true},
 		{nil, "unavailable", true},
@@ -50,7 +52,7 @@ func TestUsageFieldsMapping(t *testing.T) {
 func TestAccountRowOptionalKeyOmission(t *testing.T) {
 	// Bare row: no alias, no disabled, usage null → no freshness fields.
 	row := AccountRow(1, "a@b.com", "", "", true, nil, RowOpts{})
-	for _, k := range []string{"alias", "disabled", "usageFetchedAt", "usageAgeSeconds"} {
+	for _, k := range []string{"alias", "disabled", "setAside", "usageFetchedAt", "usageAgeSeconds"} {
 		if _, ok := row[k]; ok {
 			t.Errorf("bare row unexpectedly has key %q", k)
 		}

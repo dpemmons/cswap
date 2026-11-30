@@ -3,7 +3,8 @@
 //
 // Implements spec 04§2.1 (on-disk format + legacy handling), 04§2.5 (UsageStore
 // methods: entries/claim/reserve/record/set_poll_plan/clear_dead_token), 04§2.6
-// (_failure_backoff_s). Writes go through atomicfile (04§7.2: mkstemp → replace
+// (_failure_backoff_s), plus the Go-side DropReading (DESIGN A29: doctor drops a
+// reading taken with another account's token). Writes go through atomicfile (04§7.2: mkstemp → replace
 // → chmod 0600/0700 on non-Windows); reads are lock-free (atomic replaces).
 // LastGood is persisted verbatim as a map (Amendment A1).
 package usage
@@ -361,6 +362,40 @@ func (s *Store) ClearDeadToken(nums []string, ids map[string]Identity) error {
 		for _, key := range []string{"backoffUntil", "nextPollAt", "pollIntervalS", "lastAttemptAt", "claimedAt"} {
 			delete(row, key)
 		}
+	})
+}
+
+// DropReading removes the given slots' rows outright — the last good reading,
+// its history, the fetch and backoff state — whatever identity they carry
+// (DESIGN A29). It is for a reading that was never the slot's own: one taken
+// with another account's token, which doctor found the slot holding (set
+// aside) or the live login holding under the slot's label (relabelled). Keeping
+// such a row would show, and let the engine and the A26 hold act on, the other
+// account's quota under this slot's name; ClearDeadToken keeps the reading on
+// purpose, so it cannot serve here. The next pass starts the slot from an
+// empty row.
+//
+// The machine-wide burn log is carried through untouched, as every usage.json
+// writer does (DESIGN A28): its rates were measured on the sessions that ran,
+// whichever label they ran under. No-op for empty nums or slots with no row.
+func (s *Store) DropReading(nums []string) error {
+	if len(nums) == 0 {
+		return nil
+	}
+	lock := filelock.New(s.lockPath, 0)
+	return lock.With(func() error {
+		f := s.readFile()
+		dropped := false
+		for _, num := range nums {
+			if _, ok := f.rows[num]; ok {
+				delete(f.rows, num)
+				dropped = true
+			}
+		}
+		if !dropped {
+			return nil
+		}
+		return s.writeFile(f)
 	})
 }
 

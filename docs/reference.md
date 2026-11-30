@@ -43,6 +43,8 @@ cswap config path                           print the settings.json path
 cswap export <PATH> [--account NUM|EMAIL] [--full]
                                             export accounts to a file ("-" = stdout)
 cswap import <PATH> [--force]               import accounts from a file ("-" = stdin)
+cswap doctor [--json] [--fix] [--keychain] [--refresh] [--prune-keychain]
+                                            check that each login holds its own account's token
 cswap tui                                    interactive dashboard
 cswap watch                                  interactive dashboard, live watch page
 cswap menubar                                macOS menu bar app (not available in this build)
@@ -107,6 +109,36 @@ Accounts registered from an API key show `API key (no quota)`. `--token-status` 
 When usage cannot be fetched the row reads `usage unavailable (<reason>)` where
 `<reason>` is the last fetch error (for example `http-429`, `http-401`).
 
+Two states come from `cswap doctor`'s ownership checks:
+
+- A **set-aside** account is one `cswap doctor --fix` verified to hold another
+  account's token. Its row carries `(set aside: holds <owner>'s token)`, or
+  `(set aside: holds another account's token)` when no owner was recorded.
+  An inactive set-aside account is not fetched; its usage line reads
+  `set aside — holds another account's token; not fetched or switched to`.
+  No surface switches to it, runs it or rotates onto it (see `cswap switch`,
+  `cswap run`, `cswap auto`) until a credential lands in the slot: `cswap add`,
+  `cswap add --slot <n>`, `cswap add-token`, `cswap import`, or a `cswap doctor`
+  adoption. `cswap add` will not land the very credential the verdict was
+  reached on unless the profile endpoint has verified it as the own login of
+  the account it is saved under (see `cswap add`). Switching away from a set-aside account
+  that is active lifts the verdict too, when the login saved into it is
+  verified as its own. The verdict is stored as the `setAside` key of the
+  slot's record in `sequence.json`.
+- A **shared-token** account is an inactive account whose stored credential the
+  live login also holds, or another account with a different email or
+  organization holds. It is derived on every read and never stored. Its usage
+  line reads `shared token — another login holds this token; not fetched or
+  refreshed`. cswap does not fetch its usage or refresh its token, because a
+  refresh would consume the credential the other holder is using, and
+  `cswap run` and `cswap env` will not bootstrap a session on it.
+  `cswap doctor` says which holder's label is wrong.
+
+Neither usage sentinel is ever put on the active account's row, whose usage is
+fetched from the live login as usual; the set-aside marker is shown on any
+set-aside row, active or not. Neither sentinel prints a `last seen` line,
+because the stored reading may be another account's quota.
+
 ### Files
 
 Reads `sequence.json`, per-account `configs/` and `credentials/`, and
@@ -143,7 +175,7 @@ Always present:
 | `organizationUuid` | string | Organization UUID, or `""`. |
 | `isOrganization` | bool | `true` when `organizationUuid` is non-empty. |
 | `active` | bool | `true` for the current default login. |
-| `usageStatus` | string | One of the seven values below. |
+| `usageStatus` | string | One of the nine values below. |
 | `usage` | object \| null | Usage windows when `usageStatus` is `ok`; otherwise `null`. |
 
 Present only when applicable (additive, schemaVersion 1):
@@ -156,6 +188,7 @@ Present only when applicable (additive, schemaVersion 1):
 | `limitingWindows` | array of string | Emitted with `atLimit`; the windows at/over limit, in relevant-window order. |
 | `usageFetchedAt` | string (ISO-8601 UTC) | `usage` is non-null and the measurement time is known. |
 | `usageAgeSeconds` | number | Emitted with `usageFetchedAt`. |
+| `setAside` | object | The account is set aside. The object is the roster's verdict verbatim: `reason` (`foreign-token`), `ownerEmail`, `ownerOrg` (the token owner's organization UUID), `fingerprint` (the credential fingerprint the verdict was reached on, never a token), `at` (when it was written) and `via` (`profile`). |
 
 The `usageStatus` enumeration:
 
@@ -167,6 +200,8 @@ The `usageStatus` enumeration:
 | `keychain_unavailable` | The macOS Keychain could not be read. |
 | `relogin_required` | The account must be logged in again. |
 | `no_credentials` | No stored credentials. |
+| `set_aside` | An inactive set-aside account; not fetched. |
+| `shared_token` | An inactive account holding a token another login also holds; not fetched or refreshed. |
 | `unavailable` | Usage could not be determined for any other reason. |
 
 The `usage` object (present when `usageStatus` is `ok`) holds these keys, each
@@ -257,7 +292,8 @@ unmanaged live account), `email`, `organizationName`, `organizationUuid`,
 `isOrganization`, `managed` (bool), `usageStatus` (same enum as `list`), and
 `usage` (object or `null`). The same additive keys `list` emits per row —
 `alias`, `atLimit`, `limitingWindows`, `usageFetchedAt`, `usageAgeSeconds` —
-appear here under the same conditions.
+appear here under the same conditions. The active account never reads
+`set_aside` or `shared_token`: those values are only put on inactive rows.
 
 ### Errors
 
@@ -336,6 +372,35 @@ post-switch note is informational (see NOTES). The switch cooperates with
 Claude Code's own credential lock, so it never interleaves with a token
 refresh.
 
+A set-aside account (see `cswap list`) is never switched to. `switch <n>` onto
+one fails with the error below, with or without `--force`; there is no flag that
+overrides it, since the credential in the slot would log Claude Code in as
+another account. `switch <n>` naming the active account without `--force` is
+still the usual "already active" no-op. A bare rotation, `--strategy
+next-available`, `--strategy best` and the first switch on a machine with no
+live login all pass over a set-aside account. All but `best` say so:
+`Skipping Account-<n> (set aside: holds <owner>'s token)`, or a `Skipped ...`
+warning under `--json`. When that first switch finds every account with stored
+credentials set aside, it fails with the set-aside error (see Errors below) for
+the first of them, prefixed `No accounts remain in rotation: `, as a
+`ConfigError`. It suggests `cswap enable` only while an account that is merely
+disabled remains.
+
+A shared-token account can still be switched to by name, by a bare rotation and
+by `--strategy next-available`. `--strategy best` does not pick it, because it
+has no usage reading.
+
+When the live login no longer matches the outgoing account's stored credential,
+the switch asks the profile endpoint whose login it is before backing it up
+(spec 02§9). A login the endpoint attributes to an email that differs from the
+outgoing account's and matches no managed account is not written into the
+outgoing slot; it is kept in the unclaimed stash and the switch proceeds. This
+applies to personal accounts as well as organization accounts. Emails are
+compared ignoring case, and an add-token placeholder label
+(`setup-token-<n>@token.local` or `api-key-<n>@token.local`) is no evidence
+either way, so for a personal
+login under such a label the switch backs up as before.
+
 ### Files
 
 Reads and writes `sequence.json` (the active pointer), the live Claude Code
@@ -379,6 +444,8 @@ A `<ref>` is `{"number": <int|null>, "email": "<string>"}`. `switched` is
 | Message | Type / exit |
 |---------|-------------|
 | `No account found with identifier: <id>` | `AccountNotFoundError`, exit 1 |
+| `Account-<n> (<email>) is set aside: its stored credential holds <owner>'s token, not its own. It cannot be switched to or run until the right login lands there — log in to Claude Code as <email>, then run: cswap add --slot <n>` | `SwitchError`, exit 1 |
+| `No accounts remain in rotation: Account-<n> (<email>) is set aside: ...` (as above) | `ConfigError`, exit 1 |
 | `argument --strategy: invalid choice: '<v>' (choose from 'best', 'next-available')` | usage, exit 2 |
 | `--strategy can only be used with bare 'switch'` | usage, exit 2 |
 | `--model can only be used with 'switch --strategy best' or 'switch --strategy next-available'` | usage, exit 2 |
@@ -485,6 +552,68 @@ paired the dir's identity with the default login's token. To repair such a
 slot, log in as its account and re-add it, or overwrite it with
 `add --slot <n>`: the slot being overwritten is exempt from the check. Re-adding
 an account whose own slot already holds the same token is not a clash either.
+Nor is a set-aside account (see `cswap list`) whose verdict was reached on
+exactly this credential and names the current login's account as its owner:
+the profile endpoint has already said which side is wrong, and it is the
+set-aside account. That account keeps its verdict and its credential. This is
+the state `cswap doctor --fix` can leave after relabelling the live login, when
+the old label's account held the same login; its `cswap add --slot <n>` remedy
+then works.
+
+The token-clash check is offline, so it cannot catch a token no slot holds
+yet. When the live access token is unexpired, `add` also asks the profile
+endpoint whose token it is, once, before it takes the backup-root lock. When the server names an
+account other than the one the login's `.claude.json` names, `add` refuses
+(`ValidationError`, exit 1) and saves nothing:
+
+```
+The current login's token belongs to <owner>, but the current login says it is
+<email> (<differences>). Saving it would file that account's token under
+<email>'s name, so nothing was saved. Log in again as <email> and retry;
+'cswap doctor' shows which account each slot's token belongs to.
+```
+
+A refusal needs positive evidence: a different account UUID; a different email
+(ignoring case) with no account UUID match to explain it; or two different
+recorded organizations. An organization recorded on one side only, or an
+add-token placeholder email, is not a mismatch. Nor is an email that differs
+while the account UUIDs agree: an account whose email changed keeps its UUID,
+so the add proceeds (though, for a set-aside account, the credential is not
+thereby verified as its own; see below). Any answer other than a successful one — a 401, a 429, a timeout — an
+expired access token, or an API-key login lets the add proceed as before; the
+token is never refreshed for the check. If the credential changes between the
+check and the write and the check had found a mismatch, `add` refuses and asks
+for a re-run instead.
+
+`add` also refuses (`ValidationError`, exit 1, nothing saved) to put back into a
+set-aside account (see `cswap list`) the very credential its verdict was
+reached on, unless the check above has just verified that credential as the
+account's own. This holds for the account being refreshed, for `--slot <n>`
+naming it, and for a `--slot <m>` that would move it. A fresh login has a
+different credential and lifts the verdict as usual:
+
+```
+Account-<n> (<email>) is set aside because this same login was verified to hold
+<owner>'s token, and it has not changed since. Nothing was saved. Log in to
+Claude Code as <email> (/login), then re-run; 'cswap doctor' shows whose token
+each slot holds.
+```
+
+When the current login carries that very credential, `--slot <n>` naming the
+set-aside account under another identity (another email, or the same email
+under another organization) would replace the account, verdict and all, and
+file the foreign credential under the current login's name. That is refused
+too, with nothing saved, unless the check above has just verified the
+credential as the current login's own, or the current login is labelled as the
+verdict's owner, whose token the verdict already says it is:
+
+```
+Account-<n> (<email>) is set aside because its credential was verified to hold
+<owner>'s token, and the current login, labelled <label>, carries that same
+credential. Overwriting the slot would file that token under <label>'s name, so
+nothing was saved. Log in to Claude Code as <label> (/login), then re-run;
+'cswap doctor' shows whose token each slot holds.
+```
 
 ### Files
 
@@ -960,6 +1089,19 @@ account argument, the account is resolved from the current directory's mapping
 (see `cswap map`); if the directory has no usable mapping, `claude` launches as
 the default login. This is an experimental feature.
 
+`run` refuses a set-aside account (see `cswap list`) before it prepares
+anything, including when the account is the active default login: preparing the
+profile refreshes the stored credential, and that credential is another
+account's. The message is the one `cswap switch` prints, as a `SessionError`.
+It also refuses to bootstrap a profile for a shared-token account (see
+`cswap list`) whose credential carries a refresh token, before writing
+anything, with a `SessionError`:
+`Account-<n> holds a token another login also holds; a session on it would
+refresh that token and log the other login out, so none was started. Find out
+which account the token is with: cswap doctor`. A session would be a second
+holder of that refresh token, and the first of the two to refresh it logs the
+other out. A profile that is already valid is reused without this check.
+
 ### Files
 
 Reads `sequence.json`, `mappings.json`, per-account `configs/`/`credentials/`.
@@ -984,6 +1126,8 @@ removed account prints a warning and launches the default.
 |---------|------|
 | `unrecognized arguments: <tok>` | 2 |
 | A `SessionError` / bootstrap failure (`Error: <message>`) | 1 |
+| `Account-<n> (<email>) is set aside: ...` (`SessionError`; full text under `cswap switch`) | 1 |
+| `Account-<n> holds a token another login also holds; ...` (`SessionError`; full text under `cswap run`) | 1 |
 | Corrupt or unreadable `sequence.json` (`ConfigError`, names the file and the repair/restart options) | 1 |
 
 An API-key account cannot be run in session mode and is rejected.
@@ -1043,6 +1187,10 @@ note to stderr and exits 0, so `eval "$(cswap env <n>)"` is a safe no-op. When
 the profile is prepared and exported for this shell, overriding the preset,
 identical to `cswap run`.
 
+A set-aside account is refused, and so is bootstrapping a profile for a
+shared-token account, exactly as for `cswap run`. The refusal comes before the
+no-op above, so `cswap env <n>` naming a set-aside active account also fails.
+
 Output discipline: stdout carries only the eval-able lines. Before the export,
 one unset line is emitted for each currently-set authentication-override
 variable (see ENVIRONMENT) so it cannot shadow the pinned account. All notices
@@ -1081,6 +1229,8 @@ written (see Description).
 | `argument --shell: expected one argument` | 2 |
 | `unrecognized arguments: <tok>` | 2 |
 | `Nothing to prepare an environment for (...). Pass an account ..., map this directory ..., or clear a pinned profile with cswap env --unset.` | 1 |
+| `Account-<n> (<email>) is set aside: ...` (`SessionError`; full text under `cswap switch`) | 1 |
+| `Account-<n> holds a token another login also holds; ...` (`SessionError`; full text under `cswap run`) | 1 |
 | Corrupt or unreadable `sequence.json` (`ConfigError`, names the file and the repair/restart options) | 1 |
 
 Account resolution (an explicit `NUM\|EMAIL\|ALIAS`, or the current
@@ -1328,6 +1478,13 @@ cooldown, and quarantine rules; the order in which qualifying targets are
 tried is governed by `autoswitch.strategy` — most headroom first (`best`,
 the default) or earliest weekly renewal first (`soonest-reset`). See
 [SETTINGS](#settings) for the ordering rules.
+
+A set-aside account is never a candidate, and the engine's switch onto one is
+refused if it were attempted. A shared-token account has no usage reading, so
+it is never a candidate either, and the engine never refreshes its token before
+a switch. Neither state is put on the active account: its usage is read from
+the live login as usual, so `auto` does not fail over because the active
+account's slot is set aside or shares its token.
 
 ### Files
 
@@ -1646,6 +1803,475 @@ Done: 0 imported, 0 overwritten, 1 skipped
 
 ---
 
+## cswap doctor
+
+### Synopsis
+
+```
+cswap doctor [--json] [--fix] [--keychain] [--refresh] [--prune-keychain] [--debug]
+```
+
+### Options
+
+| Option | Type | Default | Constraints |
+|--------|------|---------|-------------|
+| `--json` | flag | off | — |
+| `--fix` | flag | off | — |
+| `--keychain` | flag | off | Acts on macOS only. Elsewhere it is accepted and adds a "not applicable" notice. |
+| `--refresh` | flag | off | — |
+| `--prune-keychain` | flag | off | Requires both `--fix` and `--keychain`. |
+| `--debug` | flag | off | — |
+
+### Description
+
+Checks that every login cswap knows about holds its own account's token: Claude
+Code's live login, every account's stored credential, and with `--keychain` on
+macOS the logins Claude Code keeps in the Keychain for each `CLAUDE_CONFIG_DIR`
+it has been run with. An account's label, its recorded email and organization,
+is only what was recorded when it was added. The token's owner is what the
+profile endpoint (`/api/oauth/profile`) answers when asked with the token
+itself. Without `--fix` or `--refresh`, doctor changes nothing and takes no
+lock.
+
+**Detection.**
+
+1. Every holder is grouped by credential fingerprint (a SHA-256 of the refresh
+   token, or of the whole credential when it has none). Holders in one group
+   hold one login.
+2. A group whose holders carry two or more labels is a `shared-token` finding,
+   with no network call: at least one label is wrong, whoever the owner is. A
+   set-aside account, a Keychain login and a holder with no recorded email add
+   no label.
+3. Each group is asked about once, with the first unexpired access token among
+   its holders, the live login's first. The live login is therefore checked
+   whenever its access token is unexpired. A group with no unexpired access
+   token is not asked, and doctor does not refresh to get one (unless
+   `--refresh`); it reads `unverified (expired)`, or `unverified (no OAuth
+   token)` when it holds no access token at all.
+4. Only a successful answer is evidence. A 401, a 429, any other HTTP error, a
+   timeout or a network failure leaves the group `unverified`, with the reason
+   `unauthorized`, `rate_limited` or `transient`. An unverified holder is never
+   a `live-mislabelled` or `foreign-token` finding and is never relabelled or
+   set aside. With `--fix --keychain`, an account whose token got a 401, or
+   whose refresh token `--refresh` found dead, can still be given a login that
+   itself verified as the account's own (see Keychain adoption).
+5. Each holder's label is judged against the owner. The verdict is `mismatch`
+   only on positive evidence: both account UUIDs recorded and different; the
+   emails different, ignoring case, with no UUID match to explain it; or both
+   organizations recorded and different. An organization recorded on one side
+   only is not a mismatch; it is noted `org unrecorded`. The verdict is `match`
+   when the emails agree, or when the account UUIDs agree and the emails do not
+   disagree. Two emails that differ under one account UUID are `inconclusive`
+   (`email differs but account uuid matches`): an account whose email changed
+   keeps its UUID, but cswap can fill a blank UUID from the token an account
+   holds, so the UUID alone does not prove the label. A missing email, or an
+   add-token placeholder email (`setup-token-<n>@token.local`,
+   `api-key-<n>@token.local`), is no evidence either way: with nothing else to
+   compare, the verdict is `inconclusive`.
+
+On macOS the live login is Claude Code's Keychain item. When that item cannot
+be read (a timeout, or a locked or denied Keychain), doctor does not fall back
+to `.credentials.json`, which is not what Claude Code reads while the item
+exists. The live login reads `unverified (keychain unreadable)`, joins no
+group, and a notice says so, also when it is the read made again after a
+`--refresh` that could not read the item. Nothing that depends on knowing the live login is
+done: no relabel, no `--refresh` (with its own notice), and every adoption
+planned is reported `refused`. Accounts are still checked by their own tokens,
+and `--fix` still sets aside one that holds another account's token. Re-run
+when the Keychain is available. When the item is read but `.credentials.json`
+is present and cannot be read, doctor runs on the Keychain item and a notice
+says the file's drift was not checked.
+
+**Findings.** Each finding carries a remedy.
+
+| Kind | Meaning |
+|------|---------|
+| `live-mislabelled` | The live login's token belongs to another account than its label names. Its `slots` are the owner's own accounts. Until it is fixed, switching away or running `cswap add` would save the owner's token under the label's name. |
+| `foreign-token` | One or more accounts hold another account's verified token. Switching to one would log Claude Code in as that account. |
+| `shared-token` | One token is held under two or more labels (above). cswap does not fetch usage for, or refresh, the inactive holders while it is shared (see `cswap list`). |
+| `orphan-login` | With `--keychain`: an account that needs a login (below) has exactly one login that is verifiably its own, and `--fix --keychain` would adopt it. |
+| `ambiguous-adoption` | With `--keychain`: an account that needs a login has suitable logins, but not exactly one, or one of them suits another account too. Nothing is adopted. Not raised for an account already set aside. |
+
+A set-aside account, an `unverified` holder and an `inconclusive` one are listed
+in the report and are not findings in themselves, so alone they never make the
+exit status 4. With `--keychain`, an account whose token was rejected (a 401,
+or dead under `--refresh`) and that has candidate logins is an `orphan-login`
+or `ambiguous-adoption` finding, which does.
+
+**Repairs (`--fix`).** `--fix` repairs only what a successful profile answer
+in this run established, in this order:
+
+1. **Relabel the live login** (`relabel-live`), when its verdict is `mismatch`.
+   Doctor rewrites `oauthAccount` in `~/.claude.json` (or the
+   `CLAUDE_CONFIG_DIR` one) from the owner's account's saved config, keeping
+   every other key, and makes that account the active one in `sequence.json`.
+   The live credential is never written. The relabel is refused when the owner
+   has no account, or more than one, that is not set aside; when
+   `.claude.json` is missing or not a JSON object; when the owner's saved
+   config has no `oauthAccount` or names another email; or when the live
+   credential changed since it was checked. If Claude Code is running the
+   relabel still goes ahead, and its detail says to re-run doctor after
+   restarting Claude Code, which keeps its own copy of the label.
+2. **Adopt** (`adopt`; macOS with `--keychain` only). See Keychain adoption
+   below.
+3. **Set aside** (`set-aside`) every other account whose verdict is `mismatch`
+   and that is not already set aside or adopted this run. The account's record
+   gets a `setAside` key (see `cswap list`). The credential stays where it is;
+   no account is deleted. The way back is to log in to Claude Code as the
+   account and run `cswap add --slot <n>`. This includes the account step 1
+   just relabelled the live login onto, when its stored credential holds
+   another account's token; its detail says the live login is already that
+   account's and to save it with `cswap add --slot <n>`, and the first switch
+   away that verifies the live login lifts the verdict too. That add works
+   even when the old label's account held the same login: that account is
+   set aside in the same step, with a verdict naming the live login's account
+   as the token's owner, and such an account does not block the add (see
+   `cswap add`). It stays set aside until its own login lands.
+4. **Prune** (`prune-keychain`; `--prune-keychain` only). See below.
+
+Then doctor drops the stored usage reading of every account set aside in this
+run, and after an applied relabel the reading of the account the old label
+named, since those readings were another account's quota. The burn-rate log is
+kept.
+
+The relabel, each adoption and each set-aside takes its own lock and makes no
+network call inside it. Inside the lock it reads what it acts on again (the
+live credential, the account's recorded email and credential, the login being
+adopted) and refuses with `state changed, re-run` when any of them is no longer
+what was checked. The prune takes no lock: its only guard is the read and
+byte-compare of the Keychain item immediately before the delete, since the
+process that could change the item, a Claude Code using that directory, takes
+no cswap lock. Each repair is reported as `applied`, `refused` (nothing was
+changed; the detail says why) or `failed`. After any applied repair, doctor reads every holder
+again and reports what remains; the run's profile answers are reused by
+fingerprint, so only a credential that appeared meanwhile is asked about.
+
+**Keychain adoption (`--keychain`, macOS).** A `CLAUDE_CONFIG_DIR` used once
+leaves its login in the Keychain under the service
+`Claude Code-credentials-<hash>` (see `cswap add`). That login may be the one an
+account holding another account's token should have had.
+
+- The scan runs `security dump-keychain` on the login keychain without `-d`, so
+  it lists item attributes and decrypts nothing. It considers only items whose
+  service matches `Claude Code-credentials-` followed by exactly eight
+  lower-case hex digits and whose account is the one Claude Code writes under
+  (`$USER`, else the OS user name). It skips the hash of every directory under
+  `sessions/`, of every account's session profile path, and of the current
+  `CLAUDE_CONFIG_DIR`. It then reads each remaining item's credential, one at a
+  time. The scan never reads, writes or deletes Claude Code's default login
+  (`Claude Code-credentials`) or cswap's own `claude-swap` items. A listing
+  that fails, or an item that cannot be read, becomes a notice, and the rest of
+  the report stands.
+- Each login joins the fingerprint grouping, so each distinct token is asked
+  about once. A login carries no label and takes no part in the label findings.
+- An account needs a login (is a target) when its verdict is `mismatch`, when
+  the endpoint answered 401 for its token, or when `--refresh` found its
+  refresh token dead.
+- A login is a candidate when nothing else (no account, the live login or
+  another Keychain login) holds its token and its owner was verified. A
+  target's own previous credential generation (`.prev`) is a candidate for that
+  account alone, when no holder and no other target's `.prev` holds it and it
+  verifies. `.prev` generations are read only in a `--keychain` run.
+- A candidate suits a target only when the owner's email equals the account's
+  (ignoring case, and not a placeholder), the organizations are equal exactly
+  (an unrecorded organization equals only an unrecorded one), and the account
+  UUIDs are equal when both are recorded.
+- A target adopts only when it has exactly one suitable candidate and that
+  candidate suits no other target. A mismatched target that cannot adopt is set
+  aside instead.
+- The adoption runs under the backup-root lock. It first checks that the
+  account and the login still hold the bytes verified. A `.prev` that is
+  neither the account's current credential nor the incoming one is copied to
+  the unclaimed stash before anything is written; if that copy fails, nothing
+  is written. Then the login is written into the account, which keeps what the
+  account held as its new `.prev`, the account's set-aside verdict and dead-token
+  state are cleared, and its stored usage reading is dropped.
+- The adopted Keychain item is left where it is. With `--prune-keychain`, each
+  login adopted in this run is read again immediately before deletion and
+  deleted only if it still holds exactly the adopted bytes. One that changed
+  (a Claude Code still running in that directory may have refreshed it) is
+  kept and the prune is reported `refused`.
+
+Without `--keychain` on macOS, a notice points at `cswap doctor --keychain`
+whenever an account holds another account's token. On Linux, WSL and Windows
+no login is adopted: Claude Code's per-directory logins there are files cswap
+cannot enumerate.
+
+**Refreshing (`--refresh`).** A refresh consumes the stored credential
+generation, so doctor refreshes nothing unless `--refresh` is given, with or
+without `--fix`. With it, doctor refreshes a holder whose access token has
+expired, so that it can be checked, only when all of these hold:
+
+- it is not the live login, which belongs to Claude Code, and the live login
+  was read (nothing is refreshed while it reads `keychain unreadable`);
+- nothing else doctor read this run holds its token: no account, not the live
+  login, and (only with `--keychain` on macOS, and only for logins the scan
+  could read) no Keychain login. Without `--keychain`, a per-directory
+  Keychain login holding the same token is not seen, and the refresh leaves it
+  holding a used generation;
+- it has a refresh token;
+- for an account: it is not set aside; it is not the live login's own account,
+  the active one in `sequence.json` or one labelled as the live login (a
+  `refused` refresh, whether or not Claude Code is running: its stored copy is
+  the generation the live login had when it was saved, already used once
+  Claude Code refreshes; the detail says when Claude Code is running, or could
+  not be ruled out); no `cswap run` session is using it (also `refused`); and
+  its refresh token is not already recorded dead in `cache/usage.json`, by the
+  poller or an earlier doctor run (also `refused`; a dead token is never
+  retried);
+- it still holds what doctor read: it is read again just before the refresh,
+  and one that changed meanwhile is a `refused` refresh saying
+  `state changed, re-run`. An account is read again under the backup-root
+  lock, and is also `refused` that way if it has become the live login's own
+  account since it was read (a `cswap switch` to it landed meanwhile). A
+  switch that lands while the refresh itself is in flight is not seen.
+
+The new credential is written back where it came from before anything uses it:
+into the account's stored credential under the backup-root lock, keeping
+`.prev`, or into the same Keychain item. The write is made only if the holder
+still holds the bytes that were refreshed. If it fails, the refresh is reported
+`failed` with `REFRESHED BUT NOT SAVED`, and the new credential is put in the
+unclaimed stash and not used. After a write error the holder holds a used
+generation that needs a fresh login; a holder whose credential changed while
+the refresh was in flight keeps the credential that replaced it. A refresh token the server rejects (`invalid_grant`) is a
+`failed` refresh: the holder reads `unverified (token dead)`, an account so
+judged is an adoption target, and the account is recorded dead in
+`cache/usage.json` exactly as the poller records it. The rejection counts only
+while the holder still holds the credential refreshed: an account is checked
+and recorded dead under the backup-root lock, and one whose stored credential
+changed while the refresh was in flight (the usage poller refreshed it, say) is
+a `failed` refresh saying `state changed, re-run`, and is not recorded dead.
+If the poller's new credential is written only after the account was recorded
+dead, the record stays unless the usage read the poller makes with it
+succeeds, and otherwise until a credential lands in the account (`cswap add
+--slot <n>`). A
+Keychain login has no such record, so a later `--refresh` run tries it again. Any other refresh
+failure is reported `failed` and writes nothing. After an applied refresh,
+doctor reads every holder again and checks the refreshed ones like any
+unexpired token; the notices are that read's. Every refresh attempted is reported as a `refreshed` repair.
+
+### Files
+
+Reads `sequence.json`, every account's stored credential (`credentials/` or the
+macOS Keychain service `claude-swap`), the owner's saved config in `configs/`
+(for a relabel), `~/.claude.json` (or `<CLAUDE_CONFIG_DIR>/.claude.json`), and
+the live credential. On macOS the live
+credential's Keychain item and `.credentials.json` are read separately, and a
+notice reports a `.credentials.json` holding a different login from the item
+Claude Code reads. With `--keychain` on macOS: the login keychain's item
+attributes, the credential of each allowlisted `Claude Code-credentials-<hash>`
+item, `sessions/`, and each target account's `.prev`. With `--refresh`:
+`cache/usage.json`, the records of live `cswap run` sessions, and, when an
+expired account is the live login's own, Claude Code's running-session and IDE
+records under `~/.claude` (or `CLAUDE_CONFIG_DIR`), to say whether Claude
+Code is running.
+
+Without `--fix` or `--refresh`, doctor writes nothing.
+
+- `--fix` writes `~/.claude.json`'s `oauthAccount` (relabel), `sequence.json`
+  (`activeAccountNumber`, `setAside`), the adopted account's stored credential
+  and `.prev`, the unclaimed stash (`credentials/.unclaimed-*`), and
+  `cache/usage.json`. The relabel takes the same locks `cswap switch` does; the
+  adoption and the set-aside take the backup-root lock.
+- `--prune-keychain` deletes adopted `Claude Code-credentials-<hash>` items. No
+  lock is taken: each item is read again and deleted only if it still holds
+  the adopted bytes.
+- `--refresh` writes the refreshed account's stored credential or Keychain item,
+  `cache/usage.json` (a dead token), and the unclaimed stash (a write-back that
+  failed).
+
+### Exit status
+
+| Code | Meaning |
+|------|---------|
+| `0` | No actionable finding remains. |
+| `1` | A handled error: the roster or the live credential could not be read, or the command was run as root outside a container. |
+| `2` | A usage error. |
+| `4` | Actionable findings remain. After `--fix`, these are the findings its repairs did not resolve. |
+
+### Output
+
+The human report goes to stdout. A header says whether anything was changed
+(`report only; nothing was changed`, or `nothing was changed but the refreshes
+below` when `--refresh` without `--fix` attempted a refresh) and which live login was
+inspected (a custom `CLAUDE_CONFIG_DIR` is named). It is followed by these
+sections:
+
+- **Live login**: its label, its shortened fingerprint and its verdict.
+- **Accounts**: one line per account with its slot, email, fingerprint, verdict
+  and the other holders of its token, and the set-aside marker.
+- **Keychain logins**: present only after a `--keychain` scan.
+- **Repairs**: present only when a repair was attempted.
+- **Findings**: each with its remedy.
+- **Notices**.
+
+A closing line counts the actionable findings. Fingerprints are shortened to
+12 hex digits. No token is ever printed.
+
+With `--json`, exactly one indented JSON document is written to stdout, and
+nothing to stderr. The exceptions are the pre-existing notes every command can
+print: a shell pinned by `cswap env`, and a migration notice; and, as for every
+command, a usage error (exit 2) and the root refusal, which are written to
+stderr as plain text with nothing on stdout. `--debug` also logs to stderr.
+
+```
+{
+  "schemaVersion": 1,
+  "platform": "macos" | "linux" | "wsl" | "windows",
+  "fix": <bool>,
+  "keychainScanned": <bool>,
+  "live": <live>,
+  "slots": [ <slot>, ... ],
+  "findings": [ <finding>, ... ],
+  "orphans": [ <orphan>, ... ],
+  "repairs": [ <repair>, ... ],
+  "notices": [ <string>, ... ],
+  "ok": <bool>
+}
+```
+
+`fix` is whether `--fix` was given. `keychainScanned` is whether the Keychain
+listing ran and succeeded. `ok` is `true` when `findings` is empty. Every array
+is always present, possibly empty. After an applied repair, `live`, `slots`,
+`findings`, `orphans` and `ok` describe the state the repairs left.
+
+`<live>`:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `labelEmail`, `labelOrg` | string | The live login's recorded email and organization UUID, or `""`. |
+| `slot` | int \| null | The account carrying the live label (the first, if several), or `null` when the login is not managed. |
+| `fingerprint` | string \| null | The live credential's fingerprint, or `null` when there is none or it could not be read. |
+| `owner` | object | Present when the token's owner was verified: `email`, `org` (organization UUID), `uuid` (account UUID), and `orgName` when known. |
+| `verdict` | string | `match`, `mismatch`, `inconclusive` or `unverified`. |
+| `reason` | string | Present when non-empty. For `unverified`: `expired`, `token dead`, `no credential`, `no OAuth token`, `unauthorized`, `rate_limited` or `transient`, and for the live login on macOS `keychain unreadable` (Claude Code's Keychain item could not be read, so the live login is unknown; see below). Otherwise the comparison's notes, comma-separated (for example `email differs, organization differs`, or `org unrecorded`). |
+| `configDir` | string | Present when `CLAUDE_CONFIG_DIR` is set: the directory whose login was inspected. |
+| `shadowFingerprint` | string | macOS only, present when `.credentials.json` holds a different login from the Keychain item. |
+
+`<slot>`: `number` (int), `email`, `fingerprint` (string or `null`),
+`verdict`, `reason` and `owner` as for `<live>`, plus `sharedWith` (present
+when other holders share the token: slot numbers as strings, `live`, and the
+service names of Keychain logins) and `setAside` (present when the account is
+set aside; the same object `cswap list --json` emits).
+
+`<finding>`:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `kind` | string | `live-mislabelled`, `foreign-token`, `shared-token`, `orphan-login` or `ambiguous-adoption`. |
+| `slots` | array of int | The accounts the finding concerns. |
+| `live` | `true` | Present when the live login is part of it. |
+| `fingerprint` | string | The token concerned. |
+| `owner` | object | Present when the owner was verified. |
+| `evidence` | object | `via` (`profile` or `fingerprint`), `outcome` (`ok`, `unauthorized`, `rate_limited`, `transient`, `expired`, `no OAuth token` or `token dead`), and `retryAfterS` when the server sent a Retry-After. |
+| `remedy` | string | What to do. |
+
+`<orphan>` (one per Keychain login the scan read, including logins another
+holder also holds):
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `service` | string | The Keychain service, `Claude Code-credentials-<hash>`. |
+| `fingerprint` | string | Its token's fingerprint. |
+| `owner` | object | Present when its owner was verified. |
+| `verdict` | string | `adoptable`, `ambiguous`, `no-target` (verified, but no account needs it), `held` (an account, the live login or another Keychain login holds the same token) or `unverified`. |
+| `reason` | string | Present for `unverified`, as for `<live>`. |
+| `candidateSlots` | array of int | The accounts it suits. |
+| `created`, `modified` | string | The Keychain's timestamps (`20261127185518Z`), when known. |
+
+`<repair>`: `kind` (`refreshed`, `relabel-live`, `adopt`, `set-aside` or
+`prune-keychain`, in the order they ran), `slot` (int; the owner's account for a
+relabel, `0` when there is none), `service` (present for a Keychain login),
+`result` (`applied`, `refused` or `failed`) and `detail`.
+
+### Errors
+
+| Message | Exit |
+|---------|------|
+| `unrecognized arguments: <tok>` | 2 |
+| `argument --prune-keychain: requires --fix and --keychain` | 2 |
+| `Failed to read the account roster: <error>` (`ConfigError`) | 1 |
+| `Failed to read credentials for current account` (`CredentialReadError`): `.credentials.json` is present but cannot be read and no Keychain item was read | 1 |
+| `Do not run this script as root (unless running in a container)` | 1 |
+
+A handled domain error (`ConfigError`, `CredentialReadError`) prints
+`Error: <message>` on stderr, or the JSON error envelope on stdout under
+`--json`. Usage errors (exit 2) and the root refusal are always written to
+stderr as plain text, even under `--json`. A repair that is refused or fails is not an error: it
+is reported in `repairs`, and the exit status follows the findings that remain.
+
+### Example (illustrative)
+
+Claude Code's live login is labelled `alice@example.com` but holds
+`bob@example.com`'s token, and an earlier switch saved it into Account-1 (on
+Linux; on macOS a notice also points at `--keychain`):
+
+```
+$ cswap doctor
+cswap doctor — report only; nothing was changed.
+Inspecting Claude Code's default login.
+
+Live login
+  label    alice@example.com (Account-1)
+  token    sha256:5d41402abc4b
+  verdict  mismatch: holds bob@example.com's token (account uuid differs, email differs, organization differs)
+
+Accounts
+    1  alice@example.com  sha256:5d41402abc4b       mismatch: holds bob@example.com's token (account uuid differs, email differs, organization differs); shared with live, 2
+    2  bob@example.com    sha256:5d41402abc4b       match; shared with live, 1
+    3  carol@example.com  sha256:7e2f0c91d3a8       match
+
+Findings (3)
+  ! live-mislabelled sha256:5d41402abc4b
+    Claude Code is logged in as bob@example.com, but its config labels the login alice@example.com. Do not switch away or run `cswap add` until this is fixed: either would save bob@example.com's token under alice@example.com's name. Log in to Claude Code again (/login) as the account you mean to use. bob@example.com's own slot is Account-2: `cswap doctor --fix` relabels the login as it, without touching the token.
+  ! shared-token sha256:5d41402abc4b
+    the live login (alice@example.com), Account-1 (alice@example.com) and Account-2 (bob@example.com) hold one token under different labels, so at least one label is wrong. cswap does not fetch usage for or refresh the inactive holders while it is shared. The token is bob@example.com's; see the other findings for the holders labelled otherwise.
+  ! foreign-token sha256:5d41402abc4b
+    Account-1 (alice@example.com) holds bob@example.com's token, not its own. Switching to it would log you in as bob@example.com. `cswap doctor --fix` sets it aside so nothing switches to it meanwhile. For each, log in to Claude Code as the account it is labelled, then run: cswap add --slot N.
+
+3 actionable findings.
+$ echo $?
+4
+
+$ cswap doctor --fix
+cswap doctor --fix — the accounts below are as the repairs left them.
+Inspecting Claude Code's default login.
+
+Live login
+  label    bob@example.com (Account-2)
+  token    sha256:5d41402abc4b
+  verdict  match
+
+Accounts
+    1  alice@example.com  sha256:5d41402abc4b       mismatch: holds bob@example.com's token (account uuid differs, email differs, organization differs); shared with live, 2 (set aside: holds bob@example.com's token)
+    2  bob@example.com    sha256:5d41402abc4b       match; shared with live, 1
+    3  carol@example.com  sha256:7e2f0c91d3a8       match
+
+Repairs (2)
+  + relabel-live applied
+    Relabelled the live login from alice@example.com to Account-2 (bob@example.com); its token was not touched.
+  + set-aside applied
+    Set Account-1 (alice@example.com) aside: it holds bob@example.com's token. It will not be switched to, run or fetched until you log in to Claude Code as alice@example.com and run: cswap add --slot 1.
+
+No actionable findings.
+```
+
+To list the findings' kinds in a script:
+
+```
+$ cswap doctor --json | jq -r '.findings[].kind'
+live-mislabelled
+shared-token
+foreign-token
+```
+
+### See also
+
+`cswap list`, `cswap add`, `cswap switch`,
+[JSON OUTPUT CONTRACT](#json-output-contract), and `docs/DESIGN.md` A29.
+
+---
+
 ## cswap tui
 
 ### Synopsis
@@ -1700,7 +2326,10 @@ auto-switch engine appears, disappears, or relabels itself on the next
 poll, rather than at the next visit to the submenu. A remove row also
 carries the account's state, in the account card's colors — `● active` for
 the account currently signed in, `(disabled)` in the warning color for one
-held out of rotation.
+held out of rotation, and `(set aside: holds <owner>'s token)` in the warning
+color for one `cswap doctor --fix` set aside (see `cswap list`). The account
+card carries the same set-aside marker. An inactive set-aside or shared-token
+account's card shows its usage note and no `last seen` line.
 
 While the disable or remove submenu is open, the accounts monitor above it shows
 only the active account's card, without the per-account rows it shows on
@@ -2448,7 +3077,7 @@ Inside the backup root:
 
 | Path | Contents |
 |------|----------|
-| `sequence.json` | The account registry: `activeAccountNumber`, `lastUpdated`, the `sequence` array of slot numbers, and an `accounts` map keyed by slot (`email`, `uuid`, `organizationUuid`, `organizationName`, `added`, and optional `alias`, `kind: "api_key"`, `disabled: true`). |
+| `sequence.json` | The account registry: `activeAccountNumber`, `lastUpdated`, the `sequence` array of slot numbers, and an `accounts` map keyed by slot (`email`, `uuid`, `organizationUuid`, `organizationName`, `added`, and optional `alias`, `kind: "api_key"`, `disabled: true`, and `setAside`, the verdict `cswap doctor --fix` writes; see `cswap list`). |
 | `settings.json` | Settings (see SETTINGS). |
 | `mappings.json` | Directory→account mappings (`schemaVersion`, `mappings` keyed by absolute path). |
 | `autoswitch_state.json` | `cswap auto` cooldown / quarantine state, guarded by `.autoswitch_state.lock`. |
@@ -2556,6 +3185,7 @@ of the match, the same as any other exhausted window (above).
 | `1` | A handled domain error (a `ClaudeSwitchError`: config, switch, session, credential, lock, transfer, or migration). Also printed for guidance-only `upgrade`. |
 | `2` | A usage error: an unknown flag, a bad value, a missing required argument, or an illegal flag combination (the argument-parser surface). |
 | `3` | `cswap auto --once` only: blocked — a switch was wanted but no viable target exists / all accounts exhausted. |
+| `4` | `cswap doctor` only: actionable findings remain. |
 | `130` | Interrupted by SIGINT (Ctrl-C). |
 
 For `cswap auto --once` the status is the tick outcome: `0` switched, `1` error,
@@ -2566,16 +3196,19 @@ build.
 ## JSON OUTPUT CONTRACT
 
 `--json` is accepted by `list`, `status`, `switch` (and `switch <id>`),
-`config list`, and `config get`; `cswap auto --json` emits JSONL. Every JSON
+`config list`, `config get`, and `doctor`; `cswap auto --json` emits JSONL. Every JSON
 payload carries `"schemaVersion": 1`.
 
-- **One document per command.** `list`, `status`, `switch`, and `config`
-  write exactly one indented (2-space) JSON document to stdout.
+- **One document per command.** `list`, `status`, `switch`, `config`, and
+  `doctor` write exactly one indented (2-space) JSON document to stdout. The
+  `doctor` document is specified under `cswap doctor`; it carries credential
+  fingerprints, never a token.
 - **JSONL for `auto`.** `cswap auto --json` writes one compact JSON object per
   event, one per line.
 - **Additive rule.** Under schemaVersion 1 the schema only grows: optional keys
   (`alias`, `disabled`, `atLimit`, `limitingWindows`, `usageFetchedAt`,
-  `usageAgeSeconds`, and the window sub-keys `resetsAt`, `countdown`, `clock`)
+  `usageAgeSeconds`, `setAside`, and the window sub-keys `resetsAt`, `countdown`,
+  `clock`)
   are present only when they apply and omitted otherwise; no existing key
   changes type or meaning. Consumers must ignore unknown keys and, for `auto`,
   unknown `event` kinds.
@@ -2627,6 +3260,17 @@ payload carries `"schemaVersion": 1`.
     and `go install`, not PyPI/uv/pipx. Pre-release builds do receive update
     notices.
   - `cswap env` is provided; it has no claude-swap (Python) counterpart.
+  - `cswap doctor` is provided; it has no claude-swap (Python) counterpart. The
+    `setAside` record key it writes, and the `set_aside` and `shared_token`
+    `usageStatus` values, are Go-only. claude-swap (Python) does not know the
+    key, so it does not refuse a set-aside account.
+  - `cswap add` asks the profile endpoint who owns the live token and refuses a
+    token the server says belongs to another account than the login's label.
+    It also refuses to put back into a set-aside account, or onto one by
+    `--slot`, the credential its verdict was reached on (see `cswap add`).
+  - A switch keeps a personal account's login it cannot attribute to the
+    outgoing account out of the outgoing slot (see `cswap switch`); claude-swap
+    (Python) backs it up into that slot.
   - `cswap list` / `cswap status` (human and `--json`) and the TUI surface an
     at-limit marker that folds in the per-model weekly windows configured by
     `autoswitch.model`. The additive `--json` fields `atLimit` and

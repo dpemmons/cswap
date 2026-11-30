@@ -18,7 +18,10 @@ import (
 
 // TestSnapshot_RotationEligible walks the truth table: slot 1 switchable +
 // enabled, slot 2 switchable + disabled, slot 3 non-switchable (no backups) +
-// enabled, slot 4 non-switchable + disabled.
+// enabled, slot 4 non-switchable + disabled, slot 5 switchable + enabled + set
+// aside (DESIGN A29) — the row only the inlined copy's set-aside clause keeps
+// out of the Auto panel, and that the parity check against the store's rotation
+// set below holds the copy to.
 func TestSnapshot_RotationEligible(t *testing.T) {
 	clk := testutil.FixedClock(t, fixedNow)
 	s := newStore(t, clk, nil) // no client: nothing is fetched this pass
@@ -26,37 +29,40 @@ func TestSnapshot_RotationEligible(t *testing.T) {
 	writeSequenceRaw(t, s, `{
   "activeAccountNumber": null,
   "lastUpdated": "2026-07-17T08:00:00Z",
-  "sequence": [1, 2, 3, 4],
+  "sequence": [1, 2, 3, 4, 5],
   "accounts": {
     "1": {"email": "on@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "x"},
     "2": {"email": "off@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "x", "disabled": true},
     "3": {"email": "bare@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "x"},
-    "4": {"email": "bareoff@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "x", "disabled": true}
+    "4": {"email": "bareoff@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "x", "disabled": true},
+    "5": {"email": "aside@example.com", "uuid": "", "organizationUuid": "", "organizationName": "", "added": "x", "setAside": {"reason": "foreign-token", "ownerEmail": "owner@example.com", "ownerOrg": "", "fingerprint": "fp", "at": "x", "via": "profile"}}
   }
 }`)
 	writeBackup(t, s, "1", "on@example.com", oauthCreds("at1", "rt1", 0), `{"oauthAccount":{}}`)
 	writeBackup(t, s, "2", "off@example.com", oauthCreds("at2", "rt2", 0), `{"oauthAccount":{}}`)
+	writeBackup(t, s, "5", "aside@example.com", oauthCreds("at5", "rt5", 0), `{"oauthAccount":{}}`)
 
 	byNum := map[string]AccountSnapshot{}
 	for _, a := range Snapshot(s, nil).Accounts {
 		byNum[a.Number] = a
 	}
 	for _, tc := range []struct {
-		num                                   string
-		switchable, disabled, wantRotEligible bool
+		num                                             string
+		switchable, disabled, setAside, wantRotEligible bool
 	}{
-		{"1", true, false, true},
-		{"2", true, true, false},
-		{"3", false, false, false},
-		{"4", false, true, false},
+		{"1", true, false, false, true},
+		{"2", true, true, false, false},
+		{"3", false, false, false, false},
+		{"4", false, true, false, false},
+		{"5", true, false, true, false},
 	} {
 		a, ok := byNum[tc.num]
 		if !ok {
 			t.Fatalf("slot %s missing from snapshot", tc.num)
 		}
-		if a.Switchable != tc.switchable || a.Disabled != tc.disabled {
-			t.Errorf("slot %s Switchable=%v Disabled=%v, want %v/%v",
-				tc.num, a.Switchable, a.Disabled, tc.switchable, tc.disabled)
+		if a.Switchable != tc.switchable || a.Disabled != tc.disabled || a.SetAside != tc.setAside {
+			t.Errorf("slot %s Switchable=%v Disabled=%v SetAside=%v, want %v/%v/%v",
+				tc.num, a.Switchable, a.Disabled, a.SetAside, tc.switchable, tc.disabled, tc.setAside)
 		}
 		if a.RotationEligible != tc.wantRotEligible {
 			t.Errorf("slot %s RotationEligible=%v, want %v", tc.num, a.RotationEligible, tc.wantRotEligible)
@@ -87,13 +93,14 @@ func TestSnapshot_RotationEligible(t *testing.T) {
 func TestSnapshot_RotationEligibleFailsClosedWithoutARoster(t *testing.T) {
 	t.Run("the rule itself", func(t *testing.T) {
 		for _, tc := range []struct {
-			name                 string
-			nilData              bool
-			switchable, disabled bool
-			want                 bool
+			name                           string
+			nilData                        bool
+			switchable, disabled, setAside bool
+			want                           bool
 		}{
 			{name: "switchable and enabled", switchable: true, want: true},
 			{name: "switchable but disabled", switchable: true, disabled: true},
+			{name: "switchable, enabled, set aside", switchable: true, setAside: true},
 			{name: "not switchable", disabled: false},
 			{name: "no roster, switchable, flag unknown", nilData: true, switchable: true},
 			{name: "no roster, not switchable", nilData: true},
@@ -103,9 +110,9 @@ func TestSnapshot_RotationEligibleFailsClosedWithoutARoster(t *testing.T) {
 				if tc.nilData {
 					data = nil
 				}
-				if got := rotationEligible(data, tc.switchable, tc.disabled); got != tc.want {
-					t.Errorf("rotationEligible(nil=%v, switchable=%v, disabled=%v) = %v, want %v",
-						tc.nilData, tc.switchable, tc.disabled, got, tc.want)
+				if got := rotationEligible(data, tc.switchable, tc.disabled, tc.setAside); got != tc.want {
+					t.Errorf("rotationEligible(nil=%v, switchable=%v, disabled=%v, setAside=%v) = %v, want %v",
+						tc.nilData, tc.switchable, tc.disabled, tc.setAside, got, tc.want)
 				}
 			})
 		}

@@ -707,6 +707,15 @@ committed under `testdata/` to enforce data compatibility.
     and re-derives those rows, re-validates every per-account action against the
     live roster before acting, and reports actions that previously succeeded in
     silence. See A21.
+13. **A personal account's login is "alien" to the outgoing slot when the label
+    names someone else** — Python's `_classify_outgoing_credential` (spec 02§9)
+    calls a resolved login that matches no slot "alien" only when it carries an
+    organization, so a personal (org-less) login falls through to "unresolved",
+    and the pre-fix backup writes that account's token into the outgoing slot
+    under the outgoing label. The Go `classifyOutgoing` also returns "alien"
+    when the resolved email differs from the outgoing label's (case-folded; an
+    add-token placeholder label is no evidence), so the login is stashed
+    instead. See A29.
 
 ---
 
@@ -3485,3 +3494,643 @@ Reverting each piece reddens a named test:
   crossing: `TestRateLimitHoldWakesForTheCrossing`;
 - the 5h and 429-only conditions: the `has 5h window` and `other error` cases
   of `TestRateLimitProjectionDoesNotApply`.
+
+## A29. cswap doctor: verified ownership, set-aside slots, and Keychain adoption (Go-side extension)
+
+Two incidents left slots labelled as one account while holding another
+account's token.
+
+- **2026-11-27** (A27). Nine accounts were re-added through a throwaway
+  `CLAUDE_CONFIG_DIR`, and `add` paired each dir's identity with the default
+  login's token. A27 fixed the cause, and `add` now refuses a token another slot
+  of a different identity holds. The nine slots already written stayed wrong,
+  and the refusal cannot say which side is wrong. Each account's own login was
+  still in the login Keychain, under the hashed service of the dir it was made
+  in (`Claude Code-credentials-<8 hex>`).
+- **2026-11-29.** Claude Code's live login was labelled in `~/.claude.json` as
+  one account while it held another account's token. A switch away saves the
+  live token into the outgoing slot under the label, and that is how it spread:
+  the labelled account's slot held the same bytes, and the owner's own slot
+  held an older generation of the same lineage. Every usage reading of the
+  active row was the owner's quota, shown under the label. The state was found
+  and repaired by hand, with `/api/oauth/profile` as the oracle.
+
+A slot's label is self-reported. Offline, cswap can prove only that two holders
+share a token (`oauth.CredentialFingerprint`), not which label is right. The
+profile endpoint, asked with the token itself, names the owner. `cswap doctor`
+combines the two (`internal/doctor`, `cli/doctorcmd.go`), and a roster key and
+two derived states keep every other surface off the wrong tokens until the
+right login lands.
+
+Two facts were measured on 2026-11-29. First,
+`GET /api/oauth/profile` returns 200 with and without
+`anthropic-beta: oauth-2025-04-20`, so none is sent, and `organization.uuid` is
+present for a personal account. Second, an attribute-only
+`security dump-keychain <login.keychain-db>` and a `find-generic-password -w`
+read of a hashed item both ran without a Keychain prompt.
+
+**Detection** (`doctor/run.go`, `findings.go`). Doctor reads every holder with
+no lock held: the live credential, with its Keychain item and `.credentials.json`
+read separately (`credstore.ReadActiveOAuthSources`); the live label from
+`~/.claude.json`; and every slot's backup. Under `--keychain` on macOS it also
+reads the allowlisted per-directory logins.
+
+- Holders are grouped by fingerprint (`ownership.Groups`). A group whose
+  holders carry two or more (email, org) labels is a `shared-token` finding with
+  no network call. Labels compare case-folded on the email and exactly on the
+  org. Set-aside slots, Keychain logins and holders with no email add no label.
+- Each group gets one `oauth.ProfileDetailed` call, made with the first
+  unexpired access token in it. Holders are ordered live first, so the live
+  login is always checked when its token is fresh, whether or not anything
+  shares it. The answer applies to every member, since every holder of one
+  refresh token holds one login. Verdicts are cached by fingerprint for the
+  run, so a re-read after the repairs asks only about a fingerprint that
+  appeared meanwhile.
+- A group with no unexpired access token is not asked. It reads
+  `unverified (expired)`, or `no OAuth token` when it holds no access token.
+- On macOS a Keychain item that could not be read is not an absent one
+  (`ActiveOAuthSources.KeychainFailed`: every bounded attempt raised, or the
+  Keychain is already known unusable this process). The plaintext file is
+  then not the login Claude Code reads, so doctor does not use it as the live
+  credential. The live login joins no group and reads
+  `unverified (keychain unreadable)`, a notice says so, and nothing that rests
+  on knowing the live login acts: there is no relabel (no live verdict),
+  `--refresh` refreshes nothing (a group of one no longer shows a token is not
+  the live one; a second notice says so), and each planned adoption is a
+  refused repair. Slot verdicts stand on their own tokens, so R3 still sets
+  aside a slot verified to hold another account's token.
+- A present but unreadable `.credentials.json` beside a readable Keychain item
+  is `ActiveOAuthSources.FileErr`, not a failed read: the item is the live
+  credential, as `ReadActive` returns it without opening the file. Doctor runs
+  and adds a notice that the shadow file's drift was not checked. With no
+  Keychain item the file is the login, and its read error stays exit 1.
+
+**The oracle** (`oauth/profile.go`). `ProfileDetailed` returns `ok`,
+`unauthorized` (401), `rate_limited` (429, with Retry-After) or `transient`
+(any other status, a timeout, a network error, or a 200 without an
+`account.uuid`). The status decides, never the body: a 429 whose body parses as
+a profile carries no owner. Only `ok` yields a verdict and an owner. No other
+outcome is evidence of ownership or triggers a relabel or a set-aside; the
+holder reads `unverified`. `unauthorized`, like `--refresh`'s `token dead`,
+only marks a slot as needing a login for R2, where the incoming login must
+itself have profiled `ok`. `Profile`, which other
+callers use, is now a wrapper over it with its old contract, including its 401
+warning, which `ProfileDetailed` does not emit.
+
+**Identity predicates** (`internal/ownership`).
+
+- `Match` is three-valued, and a mismatch needs positive evidence: both uuids
+  present and different; the emails different case-folded, the label's not an
+  add-token placeholder, with no uuid match; or both orgs present and
+  different. An org recorded on one side only is tolerated and noted
+  `org unrecorded`, because add-token slots record org `""`. It is `match`
+  when the emails agree, or when the uuids agree and the emails do not
+  disagree. Two real emails that differ under one uuid are `inconclusive`,
+  noted `email differs but account uuid matches`: a renamed account keeps its
+  uuid, so it is no mismatch, but a slot's blank uuid is backfilled from the
+  token it holds (`freshenTarget`), so a foreign token can lend the slot its
+  owner's uuid, and the uuid must not outvote the email. A placeholder or
+  missing email with nothing else to compare is `inconclusive`.
+- `Adoptable` is stricter, because it writes a credential. The emails must be
+  present, not placeholders and equal case-folded. The orgs must be equal
+  exactly, `""` only to `""`. The uuids must be equal when both are present.
+
+**Findings.**
+
+- `live-mislabelled`: the live verdict is a mismatch. Its slots are the owner's
+  own slots that are not set aside.
+- `foreign-token`: one per verified group, listing its mismatched slots that
+  are not set aside.
+- `shared-token`: as above.
+- `orphan-login` and `ambiguous-adoption`: from the adoption plan (below).
+
+Set-aside, unverified and inconclusive holders are listed and are not findings
+in themselves. A slot whose token got a 401 or was found dead is an R2 target,
+though, so under `--keychain` it can be the subject of an `orphan-login` or
+`ambiguous-adoption` finding, which counts. The exit status is 0 with no findings, 4 with any, 1 on a handled error and 2 on
+a usage error. Counting set-aside or unverified slots would fail every run on a
+roster with expired backups.
+
+**Repairs** (`--fix`, `doctor/fix.go`) run in this order, after every profile
+call has been made. R1, each R2 adoption and each R3 set-aside takes its own
+lock scope, and none is nested in another: the FileLock is non-reentrant, and
+re-entering it blocks forever on its in-process mutex. None makes a network
+call inside its lock. Each re-reads what it acts on inside the lock and refuses
+with `state changed, re-run` when the fingerprint, or the slot's email, is not
+the one verified. The prune takes no lock: `DeleteKeychainLogin` is an unlocked
+compare-and-act, because the party it races, a Claude Code using that
+directory, takes no cswap lock.
+
+- **R1, relabel live** (`switching.RelabelLive`). Runs when the live verdict is
+  a mismatch.
+  - Under `withTripleLock` it re-reads the live credential and confirms the
+    fingerprint.
+  - It works out the owner's slots itself from the roster: records `Match`
+    calls Matched to the owner, set-aside slots excluded.
+  - It snapshots the `~/.claude.json` text, splices `oauthAccount` from that
+    slot's saved config (keeping every other key), re-reads to verify, sets
+    `activeAccountNumber`, and restores the snapshot on any failure.
+  - It never calls `WriteActive`. A switch cannot do this repair, because a
+    switch first saves the live token into the outgoing slot, which is how the
+    Nov 29 state spread.
+  - Refusals (`*RelabelRefusal`):
+    - zero or several owner slots;
+    - a missing or unparseable `~/.claude.json`;
+    - a saved config with no `oauthAccount`, or one naming another email;
+    - a changed fingerprint.
+  - A running Claude Code is probed before the lock and does not stop the
+    relabel. The detail says to re-run doctor after a restart, because Claude
+    Code may write its in-memory label back.
+- **R2, adopt** (macOS, `--keychain`; `doctor/adopt.go`,
+  `lifecycle.AdoptCredential`). Described below.
+- **R3, set aside** (`lifecycle.MarkSetAside`). Every slot verified to hold
+  another account's token that is not already set aside and was not adopted
+  this run, including a slot whose adoption was ambiguous, gets
+  `setAside: {reason: "foreign-token", ownerEmail, ownerOrg, fingerprint, at,
+  via: "profile"}`. An in-lock confirm hook re-reads the slot's email and
+  fingerprint. A slot removed meanwhile is a refusal, not a failure.
+  - R3 also sets aside the slot R1 relabelled the live login onto in the same
+    run, when that slot's backup holds a foreign token: R1 still runs, because
+    a live login left mislabelled spreads on the next switch away, and the
+    backup would still start the foreign login under `run N`. The detail then
+    says the user is logged in as the slot's account already and to save it
+    with `cswap add --slot N`; the first switch away that verifies the live
+    login lifts the verdict too (below).
+  - That remedy holds in the spread shape of 2026-11-29, where the old
+    label's slot holds the live login's bytes: R3 sets that slot aside in the
+    same run with a verdict naming the live login's owner, and `add`'s
+    token-clash check (`lifecycle.rejectTokenHeldElsewhere`) skips a set-aside
+    record whose verdict was reached on exactly the bytes being saved and
+    names the label being saved as their owner (`setAsideNamesLabel`). That
+    record keeps its verdict and its bytes; only the refusal is lifted.
+- **Prune** (`--prune-keychain`). Described below.
+- **Housekeeping.** `usage.Store.DropReading` removes the rows of the slots set
+  aside this run, and after an applied relabel the row of the slot the old label
+  named. Both were the owner's quota. The burn log (A28) is carried through and
+  its records kept, because they measure sessions that really ran.
+
+After any applied repair, doctor re-reads every holder and re-assesses, so the
+report and the exit status describe what remains.
+
+**Never done:**
+
+- delete a slot;
+- write the live credential, the default login's `Claude Code-credentials`
+  item included;
+- reach a Keychain item outside the allowlist below through the `--keychain`
+  accessors;
+- relabel, set aside, or write a credential whose owner did not profile `ok`
+  this run (a 401 or dead-token slot may be an R2 target, but what is written
+  into it must have profiled `ok`);
+- refresh, except under `--refresh`.
+
+**`--keychain`** (macOS; `keychain/list.go`, `store/keychainlogins.go`,
+`doctor/keychain.go`).
+
+- `Security.List` runs `security dump-keychain <login.keychain-db>` without
+  `-d`, through `callWithin`, so the test-binary guard applies. Its budget is
+  30s. The parser keeps `genp` blocks and reads `svce`, `acct`, `cdat` and
+  `mdat` from quoted, octal-escaped or `0x`-hex values.
+- The store's Keychain client is unexported, so every read, write and delete
+  goes through four accessors that apply one allowlist:
+  - the service matches `^Claude Code-credentials-[0-9a-f]{8}$`;
+  - the account is `keychain.AccountName()`;
+  - the service is not the hash of any directory under `sessions/`, of any
+    roster slot's session dir, or of the current `CLAUDE_CONFIG_DIR`.
+  Write and delete re-read the item and require the caller's exact bytes,
+  otherwise `ErrKeychainLoginChanged`.
+- Each login joins the fingerprint grouping as an unlabelled holder, so there
+  is one profile call per distinct token, and "held nowhere else" means a group
+  of one. A failed listing or an unreadable item is a notice; the rest of the
+  report stands.
+- Without `--keychain` on macOS, a notice points at it whenever a slot is a
+  verified mismatch. Each Keychain read could raise a prompt, so the scan stays
+  opt-in.
+
+**R2, adoption.**
+
+- A target is a slot judged this run to hold another account's token (a
+  mismatch), one whose token got a 401, or one whose refresh token `--refresh`
+  found dead.
+- A source is a scanned login whose group is itself alone and whose owner
+  profiled `ok`. A target's own `.prev` is also a source for that target, when
+  no holder and no other target's `.prev` carries it and it profiles `ok`. The
+  `.prev` is read only under `--keychain` on macOS.
+- A source suits a target only on `Adoptable`. A target adopts only when it has
+  exactly one suitable source and that source suits no other target. Otherwise
+  it is an `ambiguous-adoption` finding, not raised for a slot already set
+  aside, and a mismatched target is set aside by R3 instead. An ambiguous
+  target that holds a dead or rejected token is not set aside, because R3 never
+  acts on an unverified outcome.
+- Report mode computes the same plan, so an adoptable pair is an
+  `orphan-login` finding whose remedy is `cswap doctor --fix --keychain`.
+- `AdoptCredential` runs under `WithRosterLocked`:
+  1. the confirm hook re-reads the slot and the source;
+  2. a `.prev` that is neither the slot's current credential nor the incoming
+     one goes to `WriteUnclaimed`, with its fingerprint in the manifest row, and
+     nothing is written if that fails, because a backup write keeps exactly one
+     `.prev` and overwrites it (`credstore/backup.go`);
+  3. `WriteAccountCredentials`;
+  4. a fingerprint read-back;
+  5. `ClearDeadToken` and the `setAside` clear, then the roster commit;
+  6. `DropReading`.
+  A post-write `ReadPrev` mismatch is only a warning: the write has committed,
+  and a `.enc.prev` shadowing the Keychain copy wins the read.
+- The adopted item stays in the Keychain. Under `--prune-keychain`, which the
+  CLI accepts only with `--fix` and `--keychain` (exit 2 otherwise), each login
+  adopted this run is deleted through `DeleteKeychainLogin`, which re-reads and
+  byte-compares immediately before the delete. A Claude Code still running in
+  that directory can rotate the item at any moment, and cswap cannot see that
+  process. A login adopted in an earlier run is not pruned later.
+
+**`--refresh`** (`doctor/refresh.go`). Off by default: report mode and
+`--fix` alone make no `Refresh` call. A grant consumes the stored generation.
+A fingerprint identifies one refresh-token generation, not the whole lineage:
+a holder of an older or newer generation of the same login has a different
+fingerprint, so offline nothing can prove that no other holder relies on it.
+Whether the server revokes the whole family on reuse is unmeasured. With the
+flag, in report mode or with `--fix`, before any repair, doctor refreshes a
+holder only when all of these hold:
+
+- it is not the live login, and the live login was read (not
+  `keychain unreadable`);
+- its fingerprint group is itself alone among the holders read this run.
+  Keychain logins join only when scanned (`--keychain` on macOS, and only the
+  items the scan could read), so without the scan a per-directory login
+  holding the same token is not seen and is left holding a used generation;
+- its access token is expired and it has a refresh token;
+- for a slot: it is not set aside; it is not the live login's own account,
+  that is the roster's active slot or a slot labelled exactly as the live
+  label (a refused repair); it has no live `cswap run` session (a refused
+  repair); and it is not already dead in the usage store (a refused repair);
+- it still holds the bytes read: each holder is re-read just before its grant,
+  and a changed one is a refused repair saying `state changed, re-run`. A slot
+  is re-read inside one `WithRosterLocked` scope, the scope a switch holds
+  while it moves the live login onto a slot, and there the live-account rule
+  is checked again against the roster and `~/.claude.json` as they are then: a
+  slot that has become the active one or the live label's since it was read
+  (a switch onto it landed meanwhile) is refused the same way. No lock is held
+  across the grant itself, so a switch that lands while the grant is in flight
+  is not seen; the residue is that window.
+
+The live login's own account is refused whether or not Claude Code is
+running. Its backup is the generation the live login had when it was saved.
+Once Claude Code refreshes in place that generation is used, and the backup is
+a fingerprint group of one that no offline rule can tell from a login nobody
+holds; granting it either fails, and the dead mark would quarantine the
+account in use, or forks the lineage Claude Code is on. A running Claude Code
+on the live login, or a `procdetect` probe that cannot rule one out, is named
+in the refusal (decision 1's procdetect half).
+
+The write-back comes first. The rotated credential is written back where it
+came from, compare-and-act: a slot under `WithRosterLocked` via
+`WriteAccountCredentials` (which keeps `.prev`), or the same Keychain item via
+`WriteKeychainLogin`, as Claude Code writes it on refresh. If the write fails,
+or the holder changed while the grant was in flight, the repair is `failed`
+with `REFRESHED BUT NOT SAVED`, the rotation goes to the unclaimed stash, and
+it is never used.
+
+An `invalid_grant` makes the holder read `token dead` for the rest of the run,
+and a slot's death is recorded as the usage store's dead-token quarantine
+through `usage.Store.Record`, the record the poller writes. The verdict is
+compare-and-act too: a rejection is about the bytes granted, so a slot is
+re-read and marked inside one `WithRosterLocked` scope, and only while it
+still holds them. A slot whose poller write-back (it takes the same lock)
+landed before that scope is a `failed` repair saying `state changed, re-run`,
+and is neither quarantined nor read `token dead`. A poller write-back that
+takes the lock after the mark is not undone by it: `PersistBackupCredentials`
+does not touch the usage store, so the slot stays quarantined unless the
+poller's follow-up usage fetch succeeds (`Record` zeroes the strike) or a
+credential lands (`ClearDeadToken`); this residual window is accepted, and the
+remedy is `cswap add --slot N`. A
+Keychain login has nowhere to persist its death, so a later `--refresh` run
+tries it again, and its repair detail says so where a slot's says the dead
+token will not be retried.
+After an applied refresh, the holders are re-read and verified like any
+unexpired token, and the re-read's notices replace the first read's, so a live
+login the re-read could not read gets its notice.
+The grant's own `account` block is not used as evidence. Every refresh is a
+`refreshed` repair. The text header says `nothing was changed but the refreshes
+below` when one was attempted without `--fix`.
+
+**Passive checks** flag and never fix.
+
+- **`add`** (`lifecycle/ownercheck.go`). `add` profiles the live token once,
+  after the slot check and before the overwrite prompt and the roster lock.
+  Under the lock it judges the label built from the add's email and the
+  uuid and org in the `~/.claude.json` text it read there. An `ok` mismatch
+  refuses with `cerr.Validation` and writes nothing. If the fingerprint changed
+  since the check, a mismatch refuses with "re-run", while a match or no
+  verdict proceeds. Every other outcome, an expired token, an API key and a nil
+  client fail open. This covers the auto-add on the switch path too.
+- **Outgoing classification** (`switching/classify.go`). A resolved login
+  matching no slot whose email differs from the outgoing label is `alien`
+  whatever its org (§6 item 13).
+- **Choosing a switch target, the engine, `run` and `env`** consult only the
+  `setAside` key and the derived shared-token state, so the checks cost them no
+  profile call.
+
+**State and surfaces.** The only persisted state is the optional roster key
+`setAside`. Unknown record keys survive every rewrite (`store/sequence.go`), so
+there is no schema change and no new file.
+
+- `store.SetAsideFromRecord` reads an object as a verdict, and absent, `null`
+  or `false` as none. Any other value (a hand-written `true`, a string) fails
+  closed to set aside.
+- The key is lifted only by a credential landing that is evidence of the
+  slot's own login. Either the credential is not the one the verdict was
+  reached on, landed explicitly: add or add-token in place (an explicit
+  clear), `add --slot`, `add-token --slot` and import (a fresh record), and an
+  adoption. Or the profile endpoint has just verified it as the slot label's
+  own (`Match` says `match`): `add` with an `ok` owner check for exactly the
+  bytes landing, an adoption, and a switch's `own-rotated` outgoing backup
+  (`switching.liftSetAsideIfOwn`, judged before the uuid backfill).
+- So `add`, `add --slot N` and an `add --slot M` that migrates the slot
+  refuse with `cerr.Validation`, writing nothing, to land the verdict's own
+  credential (its fingerprint) without that verification
+  (`rejectSetAsideRelanding`). An expired access token or a profile outage
+  fails the owner check open, and the offline fingerprint then says the bytes
+  are still the foreign ones.
+- An `add --slot N` that displaces the set-aside record in N (the live label is
+  another identity, or the same email under another org, since displacement
+  compares exactly) would delete the verdict with the record and land the same
+  foreign bytes under the new label. It is refused the same way
+  (`rejectSetAsideDisplacement`), unless the owner check verified the bytes or
+  the live label is the verdict's own owner (`Match` says `match`): the verdict
+  is itself an `ok` answer that these bytes are that owner's, so that owner
+  taking the slot with them is the repair.
+- Nothing else lifts it. A refresh rotation does not (`PersistBackupCredentials`
+  keeps it), nor a switch's `unresolved`, `own-family` or `own-bytes` backup,
+  nor a relabel, which lands no credential and never targets a set-aside
+  slot. add-token and import land a credential the user supplied by hand, not
+  the live login, and keep the plain rule.
+- `store.RotationEligible` and its inlined copy in `reporting/snapshot.go`
+  carry the clause, so the engine, `best` and the Auto panel never rank the
+  slot. The rotation loop has its own skip (A19's exception). The
+  fresh-machine path skips through `RotationEligible` and words its notice from
+  the key. When nothing is left in rotation, its error names `cswap enable` only
+  if a merely-disabled slot remains, and otherwise the set-aside refusal
+  (`store.SetAsideRefusalFrom`), since `enable` cannot lift the key.
+- `performSwitch` refuses under its lock (`store.SetAsideRefusalFrom`). That
+  covers `switch N`, `switch N --force`, the strategies and the engine. There
+  is no override flag, because `--force` also skips the outgoing stash.
+- `setupPreamble` refuses `run N` and `env N` before the same-active fast path,
+  because bootstrap refreshes unconditionally.
+- The list text marker is `(set aside: holds <owner>'s token)`. The list JSON
+  row gets a `setAside` object and, inactive only, `usageStatus: set_aside`.
+  The TUI card and remove-menu notes carry the marker through `AccountSnapshot`,
+  with no Facade change.
+
+The **shared-token guard** is derived on every read and never persisted
+(`store.SharedTokenSlots`, `ownership.SharesToken`). An inactive slot is flagged
+when the live login holds its fingerprint, under any label, or a slot with a
+different label does. A flagged slot gets the `shared token` sentinel
+(`usageStatus: shared_token`), so it is never fetched or refreshed. Its nil
+headroom keeps it out of the engine's candidates, so `freshenTarget` never
+reaches it. `run` and `env` refuse it in bootstrap, before anything is written
+(`store.HoldsSharedToken`), with a `SessionError` pointing at `cswap doctor`:
+skipping only cswap's own refresh would not protect the other holder, because
+the session's Claude Code would be a second holder of the refresh token and
+would refresh it itself. A shared setup token has no refresh token to rotate
+and is still seeded. A session profile already valid from an earlier bootstrap
+is reused without the check.
+
+Neither sentinel is ever put on the active row. The engine reads a sentinel on
+the current account as nil headroom and fails over ungated
+(`autoswitch/tick.go`), and the active row's usage comes from the live login.
+Neither sentinel prints a "last seen" line.
+
+**Linux, WSL and Windows** get detection, R1, R3, `--refresh` and every passive
+check. There is no Keychain scan and no adoption: per-directory
+`.credentials.json` logins cannot be enumerated. `--keychain` is accepted and
+answered with a "not applicable" notice.
+
+**JSON.** `cswap doctor --json` writes one indent-2 document on stdout and
+nothing on stderr, apart from the notes any command can print before dispatch
+(a shell pinned by `cswap env`, a migration notice), `--debug`'s console, and,
+as for every command, a usage error (`subError`, exit 2) and the root refusal
+(`guardRoot`, exit 1), which are plain text on stderr with nothing on stdout.
+A handled domain error is the JSON error envelope on stdout.
+Its top-level keys are `schemaVersion`, `platform`, `fix`, `keychainScanned`,
+`live`, `slots`, `findings`, `orphans`, `repairs`, `notices` and `ok`; every
+array is always present. `docs/reference.md` gives every field. It carries
+fingerprints only; `fingerprintOf` is the one place a credential becomes report
+material. Beside the verdicts and findings it carries the run's `notices`,
+`live.configDir` under a custom `CLAUDE_CONFIG_DIR`, `live.shadowFingerprint`
+for a `.credentials.json` that disagrees with the Keychain item, and the
+Keychain stamps of each scanned login.
+
+**Deliberately not done.**
+
+- **No persisted ledger.** Verdicts are cached by fingerprint for one run only.
+  The durable outcome is `setAside`. The passive checks need no cache: `add`
+  makes one call, and the switch-target and engine checks make none.
+- **No refresh by default.** The catch is that an expired backup or orphan
+  stays `unverified`, and its remedy is a fresh login and `cswap add --slot N`,
+  or `--refresh` under its rules.
+- **No auto-fix from a passive check.** `add` refuses; nothing sets a slot
+  aside unattended. Using the refresh grant's identity as a passive oracle is
+  deferred.
+- **No prune by default.** A leftover Keychain login is kept unless
+  `--prune-keychain`.
+
+Known limitations, accepted:
+
+- `export` does not carry `setAside`. An exported set-aside slot ships the
+  foreign token under its label, and import drops the flag.
+- The rightful inactive holder of a shared token gets no usage reading and no
+  engine candidacy until the other holder's credential is replaced. Setting the
+  other holder aside does not end the sharing.
+- A slot holding a stale generation of the live lineage has a unique
+  fingerprint, so no offline guard sees it. `--refresh` refuses the one such
+  slot it can name offline, the live login's own account; a slot that held the
+  live lineage under another label is still unseen.
+- A set-aside slot's foreign login that has rotated since the verdict has a
+  new fingerprint, so an `add` whose owner check fails open (a 429 or a
+  timeout; a fresh rotation's access token is unexpired) lifts the verdict.
+- A Claude Code still running in an orphan's directory can rotate the item
+  after an adoption, leaving the slot a used generation. `--refresh` of an
+  orphan writes into an item that such a process may also use. The
+  compare-and-set narrows this but cannot close it.
+- The dump parser is pinned against the measured shape only. The listing's
+  size and time against its 30s budget are unmeasured.
+
+Reverting each piece reddens a named test:
+
+- grouping and the predicates: same-label duplicates still flagged,
+  `TestDuplicateAccountWarnings`; the partition,
+  `TestGroupsPartitionsByFingerprint`; same label versus shared,
+  `TestGroupsSameLabelVersusShared`; `Match`'s tolerated org, placeholder and
+  uuid conflict, the cases of `TestMatch`; the strict adoption predicate,
+  `TestAdoptable`; the placeholder shape and the inconclusive zero value,
+  `TestIsPlaceholderEmail` and `TestVerdictZeroValueIsInconclusive`, and its
+  coupling to add-token, `TestTokenPlaceholderEmailIsRecognisedByOwnership`;
+  every matching slot, `TestFindAccountSlotsReturnsEveryMatch`;
+- the oracle: the status deciding over the body,
+  `TestProfileDetailedStatusDecidesNotBody`; timeouts and network errors as
+  transient, `TestProfileDetailedTimeoutIsTransient` and
+  `TestProfileDetailedNetworkErrorIsTransient`; no fail-open warning from
+  `ProfileDetailed` and `Profile` keeping its own,
+  `TestProfileDetailed401DoesNotEmitFailOpenWarning` and
+  `TestProfile401StillEmitsFailOpenWarning`; the measured body with no beta
+  header, `TestProfileDetailedOKParsesMeasuredShapeWithoutBetaHeader` and
+  `TestProfileDetailedOKWithoutOrganization`; `Profile`'s unchanged identity,
+  `TestProfileMatchesProfileDetailedIdentity`; the fake's derivation,
+  `TestFakeClientProfileDetailedDerivesFromProfileFn`; the transient zero
+  value, `TestProfileStatusZeroValueIsTransient`;
+- the set-aside clause in eligibility: `TestRotationEligible`,
+  `TestEngineFacadeExcludesSetAside`, `TestSnapshot_RotationEligible`,
+  `TestSnapshot_RotationEligibleFailsClosedWithoutARoster` and
+  `TestSelectBestSkipsSetAside`; the rotation loop's skip,
+  `TestSwitchRotationSkipsSetAside`; the fresh-machine skip,
+  `TestSwitchFreshMachineSkipsSetAside`, and its no-rotation error naming the
+  remedy that works, `TestSwitchFreshMachineNamesTheRemedyThatWorks`; the
+  `performSwitch` refusal,
+  `TestSwitchToSetAsideIsRefused` and
+  `TestSwitchToSetAsideActiveSlotForceIsRefused`; the session refusal,
+  `TestRunAndEnvRefuseSetAside`;
+- the set-aside surfaces: the inactive-only sentinel,
+  `TestCollect_SetAsideSentinelInactiveOnly`; the list JSON and marker,
+  `TestBuildListPayload_SetAsideRow` and `TestRenderAccounts_SetAsideMarker`;
+  the `set_aside` and `shared_token` tokens and the optional key,
+  `TestUsageFieldsMapping` and `TestAccountRowOptionalKeyOmission`; the TUI,
+  `TestSetAsideCardMarker`, `TestSetAsideSentinelHasNoLastSeen` and
+  `TestStateNotesSetAside`;
+- the key itself: its read rule, `TestSetAsideFromRecord`; its wording,
+  `TestSetAsideMarkerAndRefusal`; surviving rewrites,
+  `TestSetAsideSurvivesRosterRewrite`; the writer and its confirm hook,
+  `TestMarkSetAsideWritesVerdictAndKeepsRecord` and
+  `TestMarkSetAsideConfirmAbortsWrite`; cleared at every landing and kept by a
+  refresh, `TestCredentialLandingClearsSetAside`;
+- the shared-token guard: never refreshed through the collector,
+  `TestCollect_SharedTokenNeverRefreshed`; never on the active row,
+  `TestEngineTickKeepsActiveHeadroomInSharedGroup`, `TestSharedTokenSlots` and
+  `TestHoldsSharedToken`; the predicate, `TestSharesToken`; bootstrap's
+  refusal, `TestRunAndEnvRefuseSharedToken` and
+  `TestRunBootstrapRefusesSharedToken`, and a shared setup token still
+  seeded, `TestBootstrapSeedsSharedSetupToken`; the surfaces,
+  `TestListAccounts_SharedTokenRow`,
+  `TestUsageEntryLines_SharedTokenHasNoLastSeen` and
+  `TestSharedTokenSentinelHasNoLastSeen`;
+- report mode: one call per group on the Nov 29 shape,
+  `TestDoctorFindsNov29WithOneProfileCallPerGroup`; no verdict without `ok`,
+  `TestDoctorNoVerdictWithoutProfileOK`; no expired token profiled,
+  `TestDoctorNeverRefreshesExpiredTokens`; set-aside and unverified not
+  counted, `TestDoctorSetAsideAndUnverifiedDoNotCount`; the custom config dir,
+  `TestDoctorCustomConfigDirHeader`; no token in either rendering,
+  `TestDoctorOutputCarriesNoToken`; the document's shape and notices,
+  `TestDoctorReportModeShape`; the shadow file and the split-source read,
+  `TestShadowFingerprint` and `TestReadActiveOAuthSources_FileOnlyOffMacOS`;
+  an unreadable shadow file beside a readable item not failing the read,
+  `TestReadActiveOAuthSources_UnreadableShadowFile_macOS`; a Keychain item
+  that could not be read reported as such, both ways,
+  `TestReadActiveOAuthSources_KeychainFailedIsReported_macOS`; the file never
+  judged as the live login then, `TestDoctorKeychainUnreadableNeverJudgesTheFile`;
+  the dispatch and the `--prune-keychain` usage error,
+  `TestDoctorPreDispatchRegistered`; the `--help` text scoping `--refresh`'s
+  "nothing else holds" to the holders read and its no-retry promise to an
+  account, `TestDoctorHelpScopesTheRefreshClaims`; the error envelope and exit status under
+  `--json`, `TestDoctorJSONModeKeepsStderrEmpty`;
+- R1: the label written and other keys kept,
+  `TestRelabelLiveRewritesLabelNotToken`; each refusal, the rows of
+  `TestRelabelLiveRefuses`; proceeding with Claude Code running,
+  `TestRelabelLiveProceedsWithClaudeRunning`;
+- `--fix`: the Nov 29 repairs and the post-repair re-read,
+  `TestDoctorFixRepairsNov29`; the old label's reading,
+  `TestDoctorFixDropsTheOldLabelsReading` (and `DropReading` itself,
+  `TestDropReadingRemovesRowsAndKeepsBurnLog` and
+  `TestBurnLogSurvivesOtherWriters`); the in-lock fingerprint checks,
+  `TestDoctorFixAbortsOnChangedFingerprint`; nothing touched during an outage,
+  `TestDoctorFixNoMutationWithoutProfileOK`; a refused relabel reported,
+  `TestDoctorFixReportsARefusedRelabel`;
+- the passive checks: the add refusal on each path,
+  `TestAddRefusesLiveTokenOwnedByAnotherAccount`; failing open,
+  `TestAddFailsOpenWithoutProfileOK`; the re-run refusal,
+  `TestAddRefusesWhenTheCheckedLoginChanged`; the personal-account alien and
+  its placeholder and case exceptions, the rows of `TestClassifyOutgoing`, and
+  end to end, `TestSwitchPersonalAlienLoginPreserved`;
+- the listing: the parser, `TestParseDumpReadsGenericPasswordAttributes`, and
+  a quoted value read to its last quote, with `"` raw and only `\ooo`
+  escapes, `TestParseDumpQuotedValuesRunToTheLastQuote`; no
+  `-d` and the rc check, `TestListDumpsAttributesOnly`; the fake,
+  `TestFakeListReportsEveryItemSorted` (its swapped-field revert is
+  deterministic; removing the sort reddens it only on some runs, as map order
+  varies);
+- the allowlist and compare-and-act: `TestKeychainLoginAllowlist` and
+  `TestKeychainLoginCompareAndAct`;
+- the landing: the setAside clear and the `.prev` stash,
+  `TestAdoptCredentialLandsAndLiftsSetAside`; nothing written without the
+  stash, `TestAdoptCredentialWritesNothingWithoutTheStash`;
+- R2: the Nov 27 shape, its decoy and its allowlist end to end,
+  `TestDoctorAdoptsNov27`; ambiguity setting aside,
+  `TestDoctorAmbiguousAdoptionSetsAside`; the stash through doctor,
+  `TestDoctorAdoptStashesDistinctPrev`; the `.prev` source,
+  `TestDoctorRestoresVerifiedPrev`; a 401 as a target and a 429 not,
+  `TestDoctorAdoptionTargetNeedsAnAnswer`; only a token held nowhere else,
+  `TestDoctorAdoptsOnlyATokenHeldNowhereElse`, and a login held only by
+  another Keychain login reading `held` and named so,
+  `TestDoctorOrphanHeldByAnotherKeychainLogin`; nothing adopted with the live
+  login unread, `TestDoctorKeychainUnreadableAdoptsNothing`; the
+  ambiguous-adoption evidence about the target's own token,
+  `TestDoctorAmbiguousAdoptionEvidenceIsTheTargets`; the lifted verdict,
+  `TestDoctorAdoptionLiftsSetAside`; the hint, `TestDoctorHintsAtKeychain`;
+- the prune: only adopted and unchanged logins,
+  `TestDoctorPruneDeletesOnlyAdoptedUnchangedLogins`;
+- `--refresh`: opt-in, `TestDoctorRefreshIsOptIn`; only a unique, non-live,
+  not-set-aside holder, persisted first,
+  `TestDoctorRefreshOnlyUniqueAndPersistsFirst`; the live-session skip,
+  `TestDoctorRefreshSkipsALiveSession`; the in-flight landing not overwritten,
+  `TestDoctorRefreshUnsavedIsLoud`; a failed write-back reported,
+  `TestDoctorRefreshWriteBackFailureIsLoud`; a dead token marked and not
+  retried, `TestDoctorRefreshInvalidGrantMarksDead`; a dead Keychain login
+  said to be tried again, and tried again, while a dead slot is not,
+  `TestDoctorRefreshDeadKeychainLoginIsTriedAgain`; a dead slot adopting,
+  `TestDoctorRefreshDeadSlotAdoptsItsLogin`; never the live login's own
+  account, and a running Claude Code named,
+  `TestDoctorRefreshNeverTheLiveLoginsAccount`; a switch onto the slot before
+  its grant refused, by the active slot and by the live label each,
+  `TestDoctorRefreshRefusesASlotSwitchedToBeforeItsGrant`; compare-and-act
+  before the grant and before the dead mark,
+  `TestDoctorRefreshRaceWithThePoller`; a write-back refused because the holder
+  changed not calling for a fresh login, `TestDoctorRefreshUnsavedIsLoud`; the
+  re-read's notices carried, once, `TestDoctorRefreshRereadCarriesItsNotices`;
+  nothing refreshed with the live login unread,
+  `TestDoctorKeychainUnreadableRefreshesNothing`;
+- the lifting rule: the verdict's own credential re-landed by `add` unverified
+  and refused, `TestAddRefusesToRelandSetAsideCredential`; an `add --slot N`
+  displacing the set-aside record with those bytes refused, and the verdict's
+  owner let through, `TestAddDisplacingSetAsideSlotRefusesItsCredential`; the
+  switch's verified outgoing backup lifting it, and only that,
+  `TestSwitchAwayLiftsSetAsideOnlyWhenVerifiedOwn`; R1 and R3 on one slot,
+  `TestDoctorFixSetsAsideTheSlotItRelabelledOnto`; a set-aside slot whose
+  verdict names the label not blocking that label's add, and keeping its
+  verdict, `TestAddSavesTheLoginASetAsideSlotWasVerifiedToHold`, and the
+  printed remedy working end to end when the login had spread,
+  `TestDoctorFixRelabelledRemedyWorksWhenTheLoginSpread`; that exemption
+  naming only the verdict's own bytes, never another credential of the same
+  owner, `TestSetAsideNamesLabelOnlyForTheVerdictsBytes`;
+- `Match`: a uuid match under two disagreeing emails is no match, the
+  `emails differ, uuid matches` row of `TestMatch`.
+
+These pins have no guarded line to revert: most pin the absence of a call.
+Each reddens on a planted change instead:
+
+- a live-credential write in `RelabelLive` or the `--fix` path:
+  `TestRelabelLiveRewritesLabelNotToken`, `TestDoctorFixRepairsNov29`;
+- a repair wrapped in `s.Lock.With` hangs, and `TestDoctorFixRepairsNov29`
+  fails at its 5s timeout;
+- a `Refresh` call in report mode: `TestDoctorNeverRefreshesExpiredTokens`;
+- a write to the command's stderr stream in `runDoctor` or in the JSON branch
+  of `renderDomainError`, under `--json`, on the report or the handled-error
+  path: `TestDoctorJSONModeKeepsStderrEmpty`. The test runs no repair and
+  captures only the stream handed to `run()`, so a stderr write that fires
+  only after a repair, a direct write to `os.Stderr`, and the construction
+  notices (its switcher is built by `doctorSwitcher`) are not pinned;
+- a strict label comparison in place of `Match` in add's check:
+  `TestAddProceedsWhenTheVerifiedOwnerIsTheLogin`;
+- `ReadActiveOAuthSources` short-circuiting on the Keychain item:
+  `TestReadActiveOAuthSources_SeesShadowFile_macOS`.
+
+One row is redundant by design. The email-less `unresolved` row of
+`TestClassifyOutgoing` goes red only when the `rEmail != ""` guard is dropped
+and `labelNamesSomeoneElse` is also replaced by a raw email comparison.

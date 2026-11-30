@@ -52,6 +52,7 @@ Commands:
   cswap config [set KEY VALUE]     show or change settings (settings.json)
   cswap export <path>              export accounts
   cswap import <path>              import accounts
+  cswap doctor [--json] [--fix]    find logins holding another account's token
   cswap tui                        interactive dashboard (also: bare cswap)
   cswap watch                      dashboard, opened on the live watch page
   cswap menubar                    macOS menu bar app

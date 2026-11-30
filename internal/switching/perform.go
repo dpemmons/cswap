@@ -14,8 +14,11 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"strings"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
+	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
+	"git.dpemmons.com/dpemmons/cswap/internal/ownership"
 	"git.dpemmons.com/dpemmons/cswap/internal/platform"
 	"git.dpemmons.com/dpemmons/cswap/internal/printer"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
@@ -75,6 +78,15 @@ func performSwitch(s *store.Store, targetAccount string, emitOutput, forceActiva
 		}
 		targetEmail = recStr(tRec, "email")
 		targetOrg = recStr(tRec, "organizationUuid")
+		// The one set-aside guard every switch path ends in (DESIGN A29): switch N,
+		// switch N --force, the rotation, the strategies, the fresh-machine path
+		// and the auto engine all reach the live login only through here. It is
+		// decided on the roster read under the lock that commits, so a verdict
+		// written meanwhile cannot be raced past, and nothing has been mutated
+		// yet. There is no override: --force also skips the outgoing stash.
+		if msg := store.SetAsideRefusalFrom(data, targetAccount); msg != "" {
+			return cerr.Switch("%s", msg)
+		}
 		toRef := numRef(targetAccount, targetEmail)
 
 		curEmail, curOrg, curOK := s.GetCurrentAccount()
@@ -354,6 +366,9 @@ func normalSwitchBody(s *store.Store, data *store.SequenceData, tx *switchTransa
 			return err
 		}
 		if kind == "own-rotated" && prov.Resolved != nil {
+			if err := liftSetAsideIfOwn(s, data, currentAccount, prov.Resolved); err != nil {
+				return err
+			}
 			if err := backfillUUIDInData(data, currentAccount, prov.Resolved.UUID); err != nil {
 				return err
 			}
@@ -418,6 +433,48 @@ func normalSwitchBody(s *store.Store, data *store.SequenceData, tx *switchTransa
 		// The A4 switch-history INFO line — exact wording is a hard interop
 		// contract (the TUI history reader parses it).
 		s.Log.Infof("Switched from account %s to %s", currentAccount, targetAccount)
+	}
+	return nil
+}
+
+// liftSetAsideIfOwn drops a set-aside verdict from the outgoing slot num on the
+// in-hand sequence data, so the pending step-5 write commits it, when the
+// credential just backed up into it is verifiably the slot's own: the profile
+// endpoint resolved its owner (own-rotated) and ownership.Match calls that
+// owner Matched to the slot's label. It is the switch's one arm of the
+// set-aside lifting rule (DESIGN A29, lifecycle/setaside.go): a credential
+// landing that is evidence of the slot's own login. The shape it repairs is
+// doctor's own: R1 relabels the live login onto the owner's slot, and R3 then
+// sets that same slot aside for the foreign token its backup still held, so
+// the first switch away saves the slot's own login into it and lifts the
+// verdict. Every other outgoing backup leaves the key: "unresolved" is
+// unverified, and own-family / own-bytes are the very lineage the verdict was
+// reached on. It runs before the uuid backfill, so a uuid the backfill would
+// lend the slot is never what matched it.
+func liftSetAsideIfOwn(s *store.Store, data *store.SequenceData, num string, owner *oauth.Identity) error {
+	if !store.IsSetAside(data, num) {
+		return nil
+	}
+	rec, ok := accountRec(data, num)
+	if !ok {
+		return nil
+	}
+	label := ownership.Identity{
+		Email: recStr(rec, "email"),
+		Org:   recStr(rec, "organizationUuid"),
+		UUID:  strings.TrimSpace(recStr(rec, "uuid")),
+	}
+	if ownership.Match(label, ownership.Identity{Email: owner.Email, Org: owner.OrgUUID, UUID: owner.UUID}).Verdict != ownership.Matched {
+		return nil
+	}
+	delete(rec, store.SetAsideKey)
+	nb, err := encodeRec(rec)
+	if err != nil {
+		return err
+	}
+	data.Accounts[num] = nb
+	if s.Log != nil {
+		s.Log.Infof("Lifted the set-aside verdict on account %s: the login backed up into it was verified as its own", num)
 	}
 	return nil
 }

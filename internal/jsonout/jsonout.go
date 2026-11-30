@@ -1,9 +1,9 @@
 // Package jsonout builds the schema-v1 --json envelope shapes.
 //
 // Implements spec 08§9 (json_output.py) and 02§10. Field naming is camelCase;
-// optional keys (alias, disabled, freshness fields, resetsAt, countdown/clock)
-// are omitted when unset. The CLI does the single json.MarshalIndent; helpers
-// only build maps.
+// optional keys (alias, disabled, setAside, freshness fields, resetsAt,
+// countdown/clock) are omitted when unset. The CLI does the single
+// json.MarshalIndent; helpers only build maps.
 //
 // The countdown/clock recomputation that Python does via oauth.fresh_reset_strings
 // is inverted here as a package-level seam (ResetStrings) so jsonout stays a leaf
@@ -28,6 +28,15 @@ const (
 	UsageAPIKey              = "api key"
 	UsageKeychainUnavailable = "keychain unavailable"
 	UsageReloginRequired     = "re-login needed"
+	// UsageSetAside is the Go-side sentinel for an INACTIVE slot carrying the
+	// roster's setAside key (DESIGN A29): its stored credential holds another
+	// account's token, so it is never fetched. usageStatus "set_aside".
+	UsageSetAside = "set aside"
+	// UsageSharedToken is the Go-side sentinel for an INACTIVE slot whose
+	// credential the live login or a differently-labelled slot also holds
+	// (DESIGN A29): derived, never persisted, and never fetched or refreshed.
+	// usageStatus "shared_token".
+	UsageSharedToken = "shared token"
 )
 
 // FreshReset recomputes (countdown, clock) for a usage window map, or ok=false
@@ -131,6 +140,10 @@ func UsageFields(entry any) (string, map[string]any) {
 			return "keychain_unavailable", nil
 		case UsageReloginRequired:
 			return "relogin_required", nil
+		case UsageSetAside:
+			return "set_aside", nil
+		case UsageSharedToken:
+			return "shared_token", nil
 		default:
 			return "no_credentials", nil
 		}
@@ -211,10 +224,14 @@ type RowOpts struct {
 	Disabled        bool
 	AtLimit         bool
 	LimitingWindows []string
+	// SetAside is the slot's setAside verdict object as the roster stores it
+	// ({reason, ownerEmail, ownerOrg, fingerprint, at, via}; DESIGN A29), or nil.
+	SetAside map[string]any
 }
 
 // AccountRow builds the account row map. alias is present only when non-empty;
-// disabled only when true; freshness fields only alongside a non-null usage.
+// disabled only when true; setAside only when the slot is set aside; freshness
+// fields only alongside a non-null usage.
 func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEntry any, opts RowOpts) map[string]any {
 	status, usage := UsageFields(usageEntry)
 	row := map[string]any{
@@ -236,6 +253,9 @@ func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEn
 	}
 	if opts.Disabled {
 		row["disabled"] = true
+	}
+	if opts.SetAside != nil {
+		row["setAside"] = opts.SetAside
 	}
 	for k, v := range AtLimitFields(opts.AtLimit, opts.LimitingWindows) {
 		row[k] = v
