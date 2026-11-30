@@ -164,9 +164,9 @@ func liveAccountGuard(s *store.Store, in *inputs) func(h holder) string {
 			what = "it is the active account"
 		}
 		if running {
-			return what + ", and Claude Code is running on that login (or whether it is could not be checked). " +
-				"Claude Code refreshes the live login itself, so this stored copy is an earlier generation of it, " +
-				"which a grant would spend"
+			return what + ", and Claude Code is running on that login (or cswap could not tell whether it is). " +
+				"Claude Code keeps the live login refreshed itself; this stored copy is an older generation of the " +
+				"same login, and refreshing it would either fail or split the login in two"
 		}
 		return what + ". Its stored copy is the generation the live login had when it was saved, used once " +
 			"Claude Code refreshes in place, and the live login is Claude Code's; `cswap add` saves the current one into it"

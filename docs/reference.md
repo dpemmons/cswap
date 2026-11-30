@@ -2101,7 +2101,11 @@ sections:
 - **Accounts**: one line per account with its slot, email, fingerprint, verdict
   and the other holders of its token, and the set-aside marker.
 - **Keychain logins**: present only after a `--keychain` scan.
-- **Repairs**: present only when a repair was attempted.
+- **Repairs**: present only when a repair was attempted; each is `applied` or
+  `failed`.
+- **Skipped**: present only when a repair was refused before anything was
+  changed, each with the reason (for example the live login's own account under
+  `--refresh`). `--json` reports these among `repairs` with result `refused`.
 - **Findings**: each with its remedy.
 - **Notices**.
 

@@ -1,7 +1,7 @@
 // render.go — the human doctor report (DESIGN A29, Output). The JSON document
 // is the Report itself; this is the same content for a terminal: a header that
 // says which live login was inspected, the live login, every slot, the Keychain
-// logins a --keychain scan read, the repairs made, the findings that remain
+// logins a --keychain scan read, the repairs made and those skipped, the findings that remain
 // with their remedies, the notices, and a closing verdict line.
 // Fingerprints are shortened here and never accompanied by a token.
 package doctor
@@ -96,15 +96,24 @@ func WriteText(w io.Writer, r *Report) {
 		}
 	}
 
-	if len(r.Repairs) > 0 {
+	made, skipped := splitRepairs(r.Repairs)
+	if len(made) > 0 {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, printer.Bolded(fmt.Sprintf("Repairs (%d)", len(r.Repairs))))
-		for _, rp := range r.Repairs {
+		fmt.Fprintln(w, printer.Bolded(fmt.Sprintf("Repairs (%d)", len(made))))
+		for _, rp := range made {
 			mark := printer.Accent("+")
 			if rp.Result != RepairApplied {
 				mark = printer.Yellowed("!")
 			}
 			fmt.Fprintf(w, "  %s %s %s\n", mark, rp.Kind, printer.Dimmed(rp.Result))
+			fmt.Fprintf(w, "    %s\n", rp.Detail)
+		}
+	}
+	if len(skipped) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, printer.Bolded(fmt.Sprintf("Skipped (%d)", len(skipped))))
+		for _, rp := range skipped {
+			fmt.Fprintf(w, "  %s %s\n", printer.Dimmed("-"), rp.Kind)
 			fmt.Fprintf(w, "    %s\n", rp.Detail)
 		}
 	}
@@ -135,6 +144,20 @@ func WriteText(w io.Writer, r *Report) {
 	default:
 		fmt.Fprintln(w, printer.Yellowed(fmt.Sprintf("%d actionable findings.", n)))
 	}
+}
+
+// splitRepairs separates the repairs that were attempted (applied or failed)
+// from the ones refused before anything was changed, in their original order.
+// The text report counts only the first as repairs.
+func splitRepairs(repairs []Repair) (made, skipped []Repair) {
+	for _, rp := range repairs {
+		if rp.Result == RepairRefused {
+			skipped = append(skipped, rp)
+		} else {
+			made = append(made, rp)
+		}
+	}
+	return made, skipped
 }
 
 // anyRefreshAttempted reports whether a --refresh grant was made: applied, or
