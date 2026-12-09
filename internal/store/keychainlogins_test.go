@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/keychain"
@@ -139,5 +140,55 @@ func TestKeychainLoginCompareAndAct(t *testing.T) {
 	}
 	if err := s.DeleteKeychainLogin(svc, "GEN-3"); !errors.Is(err, ErrKeychainLoginChanged) {
 		t.Errorf("delete of an absent item err = %v, want ErrKeychainLoginChanged", err)
+	}
+}
+
+// TestKeychainLoginsExcludeLiveLoginDir pins the cswap login exclusion (DESIGN
+// A30): a live sign-in profile's hashed item is not listed and every accessor
+// refuses it, so a concurrent doctor --prune-keychain cannot remove an
+// in-flight login; a dead profile's leftover item stays listed as an orphan,
+// and the scan's probe leaves that dead profile sweepable.
+func TestKeychainLoginsExcludeLiveLoginDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cswap login is refused on Windows")
+	}
+	s, kc := kcStore(t)
+	user := keychain.AccountName()
+	live, err := s.NewLoginDir()
+	if err != nil {
+		t.Fatalf("NewLoginDir: %v", err)
+	}
+	t.Cleanup(func() { _ = live.Discard() })
+	liveSvc := sessprofile.KeychainServiceName(live.Cfg)
+	_ = kc.Set(liveSvc, user, "IN-FLIGHT")
+
+	dead := filepath.Join(filepath.Dir(live.Root), "r-9")
+	if err := os.MkdirAll(filepath.Join(dead, "cfg"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dead, "owner.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadSvc := sessprofile.KeychainServiceName(filepath.Join(dead, "cfg"))
+	_ = kc.Set(deadSvc, user, "LEFTOVER")
+
+	logins, err := s.KeychainLogins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logins) != 1 || logins[0].Service != deadSvc {
+		t.Fatalf("KeychainLogins = %+v, want only the dead profile's %s", logins, deadSvc)
+	}
+	if _, _, err := s.ReadKeychainLogin(liveSvc); !errors.Is(err, ErrNotKeychainLogin) {
+		t.Errorf("read of the live profile's item err = %v, want ErrNotKeychainLogin", err)
+	}
+	if err := s.DeleteKeychainLogin(liveSvc, "IN-FLIGHT"); !errors.Is(err, ErrNotKeychainLogin) {
+		t.Errorf("delete of the live profile's item err = %v, want ErrNotKeychainLogin", err)
+	}
+	if v, found, _ := kc.Get(liveSvc, user); !found || v != "IN-FLIGHT" {
+		t.Errorf("live item = %q (found %v), want it untouched", v, found)
+	}
+	if n, err := s.SweepLoginDirs(); n != 1 || err != nil {
+		t.Errorf("SweepLoginDirs after the scan = %d, %v; want 1, nil", n, err)
 	}
 }

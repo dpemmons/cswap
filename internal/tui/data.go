@@ -53,11 +53,13 @@ const allModelsSentinel = "all"
 // surface — cswap list, the account card, the watch and switch screens, the
 // shared table's span row — states it verbatim. What a NARROW table may cut off
 // such a string is a layout question and is answered in the layout (spanFloor).
+// The re-login note covers a dead refresh token and a login past its hard
+// expiry alike (DESIGN A30), and points at `cswap login`.
 var sentinelNotes = map[string]string{
 	jsonout.UsageTokenExpired:        "token expired — Claude Code refreshes the active account",
 	jsonout.UsageAPIKey:              "API key (no quota)",
 	jsonout.UsageKeychainUnavailable: "keychain unavailable — locked or in use; try again",
-	jsonout.UsageReloginRequired:     "re-login needed — refresh token dead; log in with Claude Code, then run: cswap add",
+	jsonout.UsageReloginRequired:     "re-login needed — login expired or refresh token dead; run: cswap login",
 	jsonout.UsageSetAside:            "set aside — holds another account's token; not fetched or switched to",
 	jsonout.UsageSharedToken:         "shared token — another login holds this token; not fetched or refreshed",
 }

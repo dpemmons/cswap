@@ -5,12 +5,16 @@
 // comes from Claude Code's live store (with the OAuth-Keychain-unavailable flag
 // captured for the static sentinel), every other slot reads its backup copy;
 // the org-field backfill runs first via SequenceMigrated. Go-side, each row also
-// carries its setAside verdict and the derived shared-token flag (DESIGN A29).
+// carries its setAside verdict and the derived shared-token flag (DESIGN A29),
+// and exposes its login's hard expiry from the credential it already holds
+// (DESIGN A30).
 package reporting
 
 import (
 	"strconv"
+	"time"
 
+	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 )
 
@@ -78,6 +82,26 @@ func BuildAccountsInfo(s *store.Store) []AccountInfo {
 	}
 	markSharedTokens(s, infos, activeNum)
 	return infos
+}
+
+// LoginExpiresAt is the row's login hard expiry (claudeAiOauth.
+// refreshTokenExpiresAt, DESIGN A30), or nil when unknown. It reads only the
+// credential the row already carries — the live login for the active row, the
+// slot's backup otherwise — so it costs no Keychain or file read. It is nil on
+// an inactive set-aside row: that backup holds another account's token (DESIGN
+// A29), so its expiry says nothing about this account. This one guard keeps
+// list, list --json and the snapshot (TUI card, dashboard notes) agreeing with
+// NeedsLogin, which reports no expiry for a set-aside row either. An active
+// set-aside row's credential is the live login, so it keeps its expiry.
+func (i AccountInfo) LoginExpiresAt() *time.Time {
+	if i.SetAside != nil && !i.IsActive {
+		return nil
+	}
+	exp, ok := oauth.RefreshTokenExpiresAt(i.Creds)
+	if !ok {
+		return nil
+	}
+	return &exp
 }
 
 // markSharedTokens sets SharedToken on every inactive row whose credential is

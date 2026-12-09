@@ -164,7 +164,8 @@ func usageRows(lastGood map[string]any, now float64) []usageRow {
 }
 
 // accountCardText renders the full account card: header + per-window bar rows
-// (09§5.4). threshold draws the tick; now is fractional Unix seconds.
+// (09§5.4). threshold draws the tick; now is fractional Unix seconds, and also
+// dates the login-expiry marker (loginMarker, DESIGN A30).
 func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float64, now float64) richText {
 	var t richText
 	t.add(fmt.Sprintf("%2s  ", acc.Number), segStyle{Fg: colForeground, Bold: true})
@@ -186,6 +187,9 @@ func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float6
 	if mk := acc.SetAsideMarker(); mk != "" {
 		// Warning color like disabled, but a stronger state: a set-aside slot is
 		// refused even as an explicit target (DESIGN A29).
+		t.addFg("   "+mk, colSevWarn)
+	}
+	if mk := loginMarker(acc, now); mk != "" {
 		t.addFg("   "+mk, colSevWarn)
 	}
 	if acc.AtLimit {
@@ -248,6 +252,21 @@ func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float6
 		t.addText(usageBar(padRight(r.Label, labelWidth), &pct, suffix, barWidth, stale, threshold))
 	}
 	return t
+}
+
+// loginMarker is the account's login hard-expiry marker at render time now
+// (fractional Unix seconds), parenthesised like the card's other state markers,
+// or "" (DESIGN A30). The wording and thresholds are reporting's
+// (AccountSnapshot.LoginExpiryMarker — the same rule `cswap list` prints) and
+// the window is reporting.LoginWarnDays, so no Facade method is involved. The
+// account card and the dashboard's menu notes render it; the monitor's mini
+// rows do not, because their projection deliberately takes no clock.
+func loginMarker(acc reporting.AccountSnapshot, now float64) string {
+	mk := acc.LoginExpiryMarker(unixToTime(now), reporting.LoginWarnDays())
+	if mk == "" {
+		return ""
+	}
+	return "(" + mk + ")"
 }
 
 // miniLabelCell is a non-active account's identity, the one piece the monitor

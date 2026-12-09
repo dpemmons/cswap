@@ -54,13 +54,21 @@ terminal without changing the machine-wide active login. `cswap run` and
 `cswap env` prepare and use session profiles; this is how two accounts run in
 parallel.
 
+**Login expiry.** Every Claude Code login has a hard expiry, recorded in its
+credential. Refreshing the access token does not extend it; after it, the
+account must be signed in again. cswap shows the expiry when it is known, warns
+when it is near, and stops fetching or refreshing an inactive account whose
+login has expired. `cswap login` signs such an account in again without
+touching the active login.
+
 **Relationship to claude-swap (Python).** cswap is a Go port of claude-swap
 (Python, MIT, by Onur Cetinkol). The two implementations share their on-disk
 formats and `--json` schemas: a backup store, an export file, or a switch log
 written by either implementation is read by the other. The command grammar,
 exit codes, and lock protocol are identical. The macOS menu bar application is
-not part of cswap. The update mechanism, the `cswap env` and `cswap doctor`
-commands, and the at-limit markers are Go-only; where the Go binary and the
+not part of cswap. The update mechanism, the `cswap env`, `cswap doctor` and
+`cswap login` commands, the at-limit markers, and the login-expiry markers are
+Go-only; where the Go binary and the
 Python reference diverge, the divergences are enumerated in [`docs/DESIGN.md`](docs/DESIGN.md)
 §6 and its Amendments.
 
@@ -117,6 +125,11 @@ There are two ways to register another account.
 To capture an interactive login, log out of Claude Code, log in as the second
 account, and run `cswap add` again. The new login is snapshotted into the next
 free slot and becomes active.
+
+To sign the second account in without logging Claude Code out of the first, run
+`cswap login` and choose `n`. It opens Claude Code's sign-in in a throwaway
+profile, asks before adding the result as a new account, and leaves the active
+login as it was (see [Renew an account's login](#renew-an-accounts-login)).
 
 To register an account from a setup token or API key without disturbing the
 current login, use `cswap add-token`. The token is read from the argument, from
@@ -211,20 +224,28 @@ Markers, per line:
 - `(set aside: holds <owner>'s token)` — `cswap doctor --fix` found this
   account's stored credential belongs to another account. Nothing switches to
   it or runs it until you log in as the account and run `cswap add --slot N`.
+- `(login expires in 4d)` / `(login expired 2d ago)` — the account's login
+  reaches its hard expiry within the warn window (7 days by default; set
+  `CSWAP_LOGIN_WARN_DAYS` to change it), or has passed it. An inactive account
+  whose login has expired is no longer fetched; its usage line reads `re-login
+  needed — login expired or refresh token dead; run: cswap login`. An inactive
+  set-aside account carries no expiry marker, because its stored credential is
+  another account's.
 
 The second line per account is usage. For an OAuth account with a healthy fetch
 it shows the 5-hour and 7-day percentages and reset times; `usage unavailable
 (http-NNN)` reports a failed fetch and its HTTP status; `API key (no quota)`
 marks an account authenticated by API key, which has no measured quota.
 
-Add `--token-status` for each OAuth account's token expiry and refresh state:
+Add `--token-status` for each OAuth account's token expiry and refresh state,
+and its login's hard expiry when that is known:
 
 ```
 $ cswap list --token-status
 Accounts:
   1: alice@example.com [personal] (active)
      usage unavailable (http-429)
-     • oauth: unknown expiry, refresh token no
+     • oauth: fresh, refresh token yes, expires 14:05 in 3h 12m, login expires Jan 6 10:11 in 29d 23h
   ...
 ```
 
@@ -258,6 +279,55 @@ Claude Code keeps per `CLAUDE_CONFIG_DIR`, and `--fix --keychain` writes an
 unambiguous one back into its account. Doctor refreshes no token unless given
 `--refresh`. The full contract is under `cswap doctor` in
 [`docs/reference.md`](docs/reference.md).
+
+### Renew an account's login
+
+A login stops working when its hard expiry passes or its refresh token is
+revoked. `cswap login` signs an inactive account in again. It runs Claude
+Code's own sign-in (`claude auth login`) in a throwaway profile, checks that
+you signed in as the account you asked for, and saves the login as that
+account's stored credential. The active login, the active account and any
+running Claude Code session are not changed, and the throwaway profile is
+deleted afterwards.
+
+With no argument it lists the accounts that need a login and asks which one to
+sign in:
+
+```
+$ cswap login
+Accounts that need a login:
+  1)  3  carol@example.com [personal]  login expired 2d ago
+  2)  2  bob@example.com [personal]    login expires in 3d
+Choose 1-2, n = new account, q = quit: 1
+
+Opening Claude Code's sign-in for carol@example.com in a throwaway profile.
+Your live login and running sessions are not touched.
+Logged in as carol@example.com [personal].
+Updated credentials for Account 3 (carol@example.com [personal]).
+Login expires 2027-01-06 (in 30d).
+Another login? [y/N] n
+```
+
+`cswap login 3` (or an email or alias) signs one account in directly. `cswap
+login` needs an interactive terminal and is not available on Windows. It does
+not sign in the active account: renew that one with `/login` in Claude Code,
+then run `cswap add`. Nor does it sign in an API-key account; replace its key
+with `cswap add-token`.
+
+`cswap login --check` prints the same list without a terminal and without a
+network call, and exits 4 when any account needs a login, so a scheduled job
+can watch for logins that are about to expire:
+
+```
+$ cswap login --check
+3  carol@example.com [personal]  login_expired   2026-12-05T10:11:12Z
+2  bob@example.com [personal]    login_expiring  2026-12-10T09:00:00Z
+$ echo $?
+4
+```
+
+`--json` with `--check` prints the list as one JSON document. The full contract
+is under `cswap login` in [`docs/reference.md`](docs/reference.md).
 
 ### Alias accounts
 
@@ -566,6 +636,7 @@ Inside the backup store:
 | `cache/usage.json`        | Cached usage fetches.                                         |
 | `cache/update_check.json` | Cached update-check result.                                  |
 | `sessions/`               | Session profiles for `cswap run` and `cswap env`.            |
+| `login-tmp/`              | `cswap login`'s throwaway sign-in profiles, while in use.     |
 | `claude-swap.log`         | The switch log; rotates at 1 MB, keeping 3 backups.          |
 
 The full per-command contract — arguments, defaults, exit codes, JSON schemas,

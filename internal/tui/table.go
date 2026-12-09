@@ -643,7 +643,7 @@ func shownContent(full, shown int) int {
 //
 // A SPAN row asks the same of (e), but only as far as its FLOOR: the label
 // column is SHARED, and a message measured at its full width would buy itself
-// room out of every other account's email — one long note (the 82-column
+// room out of every other account's email — one long note (the 71-column
 // re-login sentinel) erasing every healthy row's identity. So the quantity that
 // drives (e) on a span row's behalf is spanFloorWidth, the row at the stub its
 // message is guaranteed, never the message's own width; past that floor the

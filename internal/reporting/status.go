@@ -6,7 +6,8 @@
 // (_active_account_usage), so freshness/backoff/claim gating and the shared
 // cache/usage.json behave identically. The JSON payload carries the decision-
 // grade projection: stale beyond STALE_OK_S reports unavailable, not "ok" with
-// old numbers.
+// old numbers. Both forms also report the active login's hard expiry (DESIGN
+// A30): the optional loginExpiresAt key, and a dim line in the human view.
 package reporting
 
 import (
@@ -14,6 +15,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
 	"git.dpemmons.com/dpemmons/cswap/internal/printer"
@@ -54,7 +56,7 @@ func buildStatusPayload(s *store.Store) map[string]any {
 	recOrgUUID := recStr(rec, "organizationUuid")
 	alias := recStr(rec, "alias")
 
-	entry := activeAccountUsage(s, accountNum, email, recOrgUUID)
+	entry, info := activeAccountUsage(s, accountNum, email, recOrgUUID)
 	status, usageJSON := jsonout.UsageFields(entry.DecisionValue())
 
 	n, _ := strconv.Atoi(accountNum)
@@ -84,6 +86,9 @@ func buildStatusPayload(s *store.Store) map[string]any {
 			active[k] = v
 		}
 	}
+	for k, v := range jsonout.LoginExpiryFields(info.LoginExpiresAt()) {
+		active[k] = v
+	}
 	return map[string]any{
 		"schemaVersion":        jsonout.SchemaVersion,
 		"active":               active,
@@ -100,7 +105,10 @@ func unmanagedStatus(email string) map[string]any {
 	}
 }
 
-// renderStatus prints the human status view to w (spec 02§12).
+// renderStatus prints the human status view to w (spec 02§12). When the active
+// login is inside the warn window or past its hard expiry it adds one dim line
+// saying so and how to renew it (DESIGN A30): cswap login refuses the active
+// account, so the renewal is Claude Code's own /login followed by cswap add.
 func renderStatus(w io.Writer, s *store.Store) {
 	email, orgUUID, ok := s.GetCurrentAccount()
 	if !ok {
@@ -121,7 +129,7 @@ func renderStatus(w io.Writer, s *store.Store) {
 	rec, _ := recordFor(data, accountNum)
 	tag := displayTag(recStr(rec, "organizationName"))
 	total := len(data.Accounts)
-	entry := activeAccountUsage(s, accountNum, email, orgUUID)
+	entry, info := activeAccountUsage(s, accountNum, email, orgUUID)
 	marker := ""
 	if mk := atLimitMarker(entry.DecisionValue(), configuredModels(s)); mk != "" {
 		marker = " " + mk
@@ -129,15 +137,26 @@ func renderStatus(w io.Writer, s *store.Store) {
 	fmt.Fprintf(w, "%s %s (%s %s)%s\n",
 		printer.Bolded("Status:"), printer.Accent("Account-"+accountNum), email, printer.Muted("["+tag+"]"), marker)
 	fmt.Fprintf(w, "  %s\n", printer.Dimmed(fmt.Sprintf("Total managed accounts: %d", total)))
+	if mk := loginExpiryMarker(info.LoginExpiresAt(), s.Clk.Now(), LoginWarnDays()); mk != "" {
+		fmt.Fprintf(w, "  %s\n", printer.Dimmed(statusLoginLine(mk)))
+	}
 	for _, line := range usageEntryLines(entry) {
 		fmt.Fprintf(w, "  %s\n", line)
 	}
 }
 
+// statusLoginLine is the status view's login-expiry line: the shared marker,
+// capitalised, plus the renewal route for the active account (DESIGN A30).
+func statusLoginLine(marker string) string {
+	return "L" + strings.TrimPrefix(marker, "l") + " — renew with /login in Claude Code, then cswap add"
+}
+
 // activeAccountUsage builds a single-account info row for the active slot and
 // runs it through the shared collector (spec 02§12 _active_account_usage), so
-// freshness/backoff/claim gating matches list exactly.
-func activeAccountUsage(s *store.Store, accountNum, email, orgUUID string) usage.UsageEntry {
+// freshness/backoff/claim gating matches list exactly. The row is returned too,
+// so the caller reads the login expiry from the credential already read rather
+// than reading the live login a second time (DESIGN A30).
+func activeAccountUsage(s *store.Store, accountNum, email, orgUUID string) (usage.UsageEntry, AccountInfo) {
 	val, kcUnavail, _ := s.Creds.ReadActive()
 	n, _ := strconv.Atoi(accountNum)
 	info := AccountInfo{
@@ -149,5 +168,5 @@ func activeAccountUsage(s *store.Store, accountNum, email, orgUUID string) usage
 		KeychainUnavailable: kcUnavail,
 	}
 	entries := CollectUsageEntries(s, []AccountInfo{info}, nil)
-	return entries[accountNum]
+	return entries[accountNum], info
 }

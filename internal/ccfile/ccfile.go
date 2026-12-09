@@ -128,18 +128,35 @@ func SpliceOAuthAccount(configText string, oauth map[string]any) (string, error)
 // organizationUuid yields "" (personal account), mirroring Python's
 // `oauth.get("organizationUuid", "") or ""`.
 func ReadOAuthIdentity() (email, orgUUID string, ok bool) {
-	m := readLenient(paths.GetGlobalConfigPath())
-	if m == nil {
-		return "", "", false
+	// An absent or unreadable file parses as "" — not an object, so not ok.
+	data, _ := os.ReadFile(paths.GetGlobalConfigPath())
+	email, orgUUID, _, ok = ParseOAuthIdentity(string(data))
+	return email, orgUUID, ok
+}
+
+// ParseOAuthIdentity is ReadOAuthIdentity's pure form over a config file's
+// text, also returning the organizationName: the identity a config text
+// carries in its oauthAccount. ok is false when the text is not a JSON object,
+// the oauthAccount is missing or not an object, or emailAddress is blank. A
+// null or missing organizationUuid / organizationName yields "".
+//
+// cswap login (DESIGN A30) reads a throwaway sign-in profile's config text
+// with this, so the identity it confirms is parsed from exactly the bytes it
+// later stores.
+func ParseOAuthIdentity(text string) (email, orgUUID, orgName string, ok bool) {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(text), &m); err != nil || m == nil {
+		return "", "", "", false
 	}
 	// A nil map (missing/typed-wrong oauthAccount) reads as zero values below.
 	oauth, _ := m["oauthAccount"].(map[string]any)
 	email, _ = oauth["emailAddress"].(string)
 	if email == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	orgUUID, _ = oauth["organizationUuid"].(string)
-	return email, orgUUID, true
+	orgName, _ = oauth["organizationName"].(string)
+	return email, orgUUID, orgName, true
 }
 
 // readLenient reads and parses path into a JSON object, returning nil on any

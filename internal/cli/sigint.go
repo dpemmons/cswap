@@ -7,12 +7,17 @@
 // semantics — print the cancelled note, route stderr-vs-stdout by JSON mode,
 // exit 130. Installed only from Main() (the real entry), so run()-driven tests
 // never trip it.
+//
+// DESIGN A30 (`cswap login`) adds suspension: the handler is a loop over every
+// SIGINT that swallows the ones arriving while an interactive claude child owns
+// the terminal (suspendSigint), and cancels on the first one outside that span.
 package cli
 
 import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -57,19 +62,57 @@ func currentSigintNote() string {
 	return "Operation cancelled"
 }
 
+// sigintSuspended, while true, makes the SIGINT handler swallow Ctrl-C instead
+// of cancelling. `cswap login` (DESIGN A30) sets it for exactly the span an
+// interactive `claude auth login` child owns the terminal: the child sits in
+// cswap's foreground process group, so the same Ctrl-C reaches it and the child
+// decides what it means; cswap must stay alive to inspect and discard the
+// throwaway login directory afterwards.
+//
+// This is a flag the handler consults, never signal.Ignore: an ignored
+// disposition (SIG_IGN) survives exec, so the child would inherit a SIGINT it
+// can never receive. A caught signal is reset to the default in the child.
+var sigintSuspended atomic.Bool
+
+// suspendSigint makes the SIGINT handler swallow Ctrl-C until the returned
+// resume func runs (DESIGN A30). resume restores the state suspendSigint found,
+// so suspensions nest when resumed in LIFO order, and calling resume more than
+// once is harmless. The login orchestrator brackets each interactive child with
+// it: `resume := suspendSigint(); defer resume()`.
+func suspendSigint() (resume func()) {
+	prev := sigintSuspended.Swap(true)
+	var once sync.Once
+	return func() { once.Do(func() { sigintSuspended.Store(prev) }) }
+}
+
 // installSigint wires SIGINT to the reproduced cancel-note + exit-130 path.
 func installSigint(s ioStreams) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGINT)
-	go func() {
-		<-ch
+	go sigintLoop(ch, &sigintSuspended, func() {
 		// Restore any terminal state a live prompt left off (echo disabled by a
 		// no-echo Secret prompt); exiting from this goroutine skips the prompt's
 		// deferred restore, so run the registered cleanups first (spec 08§5).
 		lifecycle.RunCleanups()
 		writeSigintNote(s)
-		os.Exit(130)
-	}()
+	}, os.Exit)
+}
+
+// sigintLoop is installSigint's handler, with the signal channel, suspension
+// flag, cancel action and exit injected so tests drive it without os.Exit. It
+// handles every SIGINT in turn: one delivered while suspended is swallowed and
+// the loop keeps listening (DESIGN A30); the first one delivered while not
+// suspended runs cancel, then exit(130), and ends the loop. The loop also ends
+// when ch is closed.
+func sigintLoop(ch <-chan os.Signal, suspended *atomic.Bool, cancel func(), exit func(int)) {
+	for range ch {
+		if suspended.Load() {
+			continue
+		}
+		cancel()
+		exit(130)
+		return
+	}
 }
 
 // writeSigintNote writes the cancel note to the stream the active command's

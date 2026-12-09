@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
@@ -65,6 +66,13 @@ func TestCollect_SetAsideSentinelInactiveOnly(t *testing.T) {
 // switchable backup, and returns the store.
 func setAsideListStore(t *testing.T) *store.Store {
 	t.Helper()
+	return setAsideListStoreWith(t, oauthCreds("at2", "rt2", farFutureMS))
+}
+
+// setAsideListStoreWith is setAsideListStore with slot 2's backup credential
+// given (the set-aside verdict says it holds carol@'s token).
+func setAsideListStoreWith(t *testing.T, slot2Backup string) *store.Store {
+	t.Helper()
 	s := newStore(t, testutil.FixedClock(t, fixedNow), nil)
 	writeLiveConfig(t, s, "alice@example.com", "")
 	writeSequenceRaw(t, s, `{
@@ -75,7 +83,7 @@ func setAsideListStore(t *testing.T) *store.Store {
   }
 }`)
 	writeActiveCreds(t, s, oauthCreds("at1", "rt1", farFutureMS))
-	writeBackup(t, s, "2", "bob@example.com", oauthCreds("at2", "rt2", farFutureMS), `{"oauthAccount":{"emailAddress":"bob@example.com"}}`)
+	writeBackup(t, s, "2", "bob@example.com", slot2Backup, `{"oauthAccount":{"emailAddress":"bob@example.com"}}`)
 	return s
 }
 
@@ -129,5 +137,59 @@ func TestRenderAccounts_SetAsideMarker(t *testing.T) {
 	}
 	if strings.Contains(out, "1: alice@example.com [personal] (active) (set aside") {
 		t.Errorf("the active row is not set aside:\n%s", out)
+	}
+}
+
+// TestSetAside_NoLoginExpiry pins that an INACTIVE set-aside row reports no
+// login expiry on any surface (DESIGN A29/A30): its backup holds another
+// account's token, so that token's refreshTokenExpiresAt says nothing about
+// this account. Slot 2's backup carries carol@'s login, expired 2 days ago;
+// the list marker, the list --json loginExpiresAt key and the snapshot field
+// (which feeds the TUI card and dashboard notes) must all be absent, agreeing
+// with NeedsLogin. An ACTIVE set-aside row's credential is the live login, so
+// it keeps its expiry.
+func TestSetAside_NoLoginExpiry(t *testing.T) {
+	now := mustNow(t)
+	testutil.Unsetenv(t, LoginWarnDaysEnv)
+	foreign := loginCreds("at2", "rt2", now.Add(-48*time.Hour))
+	s := setAsideListStoreWith(t, foreign)
+
+	infos := BuildAccountsInfo(s)
+	for _, info := range infos {
+		if info.Number == 2 && info.LoginExpiresAt() != nil {
+			t.Errorf("inactive set-aside slot 2 LoginExpiresAt = %v, want nil", info.LoginExpiresAt())
+		}
+	}
+
+	var buf bytes.Buffer
+	renderAccounts(&buf, s, infos, CollectUsageEntries(s, infos, map[string]bool{}), false)
+	if line := rowLine(t, buf.String(), "2"); strings.Contains(line, "login") {
+		t.Errorf("set-aside row carries the foreign token's login marker: %q", line)
+	}
+
+	got, err := ListAccounts(s, false, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range got.(map[string]any)["accounts"].([]any) {
+		row := raw.(map[string]any)
+		if row["number"].(int) != 2 {
+			continue
+		}
+		if v, present := row["loginExpiresAt"]; present {
+			t.Errorf("set-aside row 2 list --json loginExpiresAt = %#v, want the key absent", v)
+		}
+	}
+
+	for _, acc := range Snapshot(s, map[string]bool{}).Accounts {
+		if acc.Number == "2" && acc.LoginExpiresAt != nil {
+			t.Errorf("set-aside slot 2 snapshot LoginExpiresAt = %v, want nil", acc.LoginExpiresAt)
+		}
+	}
+
+	active := AccountInfo{Number: 2, Email: "bob@example.com", IsActive: true, Creds: foreign,
+		SetAside: &store.SetAside{Reason: "foreign-token", OwnerEmail: "carol@example.com"}}
+	if active.LoginExpiresAt() == nil {
+		t.Errorf("an ACTIVE set-aside row lost its live login's expiry")
 	}
 }

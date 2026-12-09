@@ -19,6 +19,10 @@ cswap switch --strategy {best|next-available} [--model NAMES] [--json]
 cswap add [--slot NUM] [--alias NAME]       snapshot the current login as an account
 cswap add-token [TOKEN|-] [--email EMAIL] [--slot NUM]
                                             register a setup-token or API key
+cswap login [<NUM|EMAIL|ALIAS>] [--sso] [--warn-days N]
+                                            sign an account in again; the live login is untouched
+cswap login --check [--json] [--warn-days N]
+                                            list the accounts that need a login
 cswap remove <NUM|EMAIL|ALIAS>              remove an account (prompts to confirm)
 cswap disable <NUM|EMAIL|ALIAS>             hold an account out of auto-rotation
 cswap enable <NUM|EMAIL|ALIAS>              return a disabled account to rotation
@@ -139,6 +143,50 @@ fetched from the live login as usual; the set-aside marker is shown on any
 set-aside row, active or not. Neither sentinel prints a `last seen` line,
 because the stored reading may be another account's quota.
 
+**Login expiry.** A Claude Code login has a hard expiry, which Claude Code
+records in the credential as `claudeAiOauth.refreshTokenExpiresAt` (epoch
+milliseconds). Refreshing the access token does not move it; after it, the
+refresh token is refused and the account must be signed in again. The active
+row reads the live login's expiry and every other row reads its stored
+credential's. A value that is absent, not a number, not positive, below
+`1e12` (a seconds epoch) or above `1e14` is treated as unknown, and an
+unknown expiry changes nothing. A login counts as expired 2 minutes after its
+expiry, to allow for clock skew.
+
+- The row carries a yellow `(login expired <age> ago)` marker once the login
+  has expired, and `(login expires in <time>)` while the expiry is at most the
+  warn window away: `CSWAP_LOGIN_WARN_DAYS` days (0–90; default 7; `0` hides
+  the second marker only). The time is one unit, rounded down: `4d`, `5h`,
+  `12m` or `<1m`.
+- With `--token-status`, the token line ends with `, login expires <clock> in
+  <countdown>` or `, login expired <clock> (<age> ago)`.
+- An inactive account whose login has expired is not fetched or refreshed,
+  because its refresh token can only be refused. Its `usageStatus` is
+  `relogin_required`, and its usage line reads `re-login needed — login
+  expired or refresh token dead; run: cswap login`. `cswap auto` does not
+  switch to it, because it has no headroom. The state is derived on every read
+  and never stored, so it clears as soon as a new login lands in the slot.
+  There is one exception: the account's session profile (`cswap run`,
+  `cswap env`) holds a login of the account's own identity, with an access
+  token, whose own login has not expired (or has no known expiry). If that
+  access token is still fresh, usage is fetched through the profile as before.
+  If it has expired but a session using the profile is running, the account
+  reads `token_expired` and nothing is refreshed; the running session renews
+  it. A profile whose access token has expired with no session running does
+  not count, because the fetch would fall back to the expired stored login.
+  The expiry is checked again just before that fallback, so a profile that
+  ages out in between still gets `relogin_required` with no refresh.
+  The active account never gets this state, because its credential is the live
+  login, which Claude Code owns.
+- An inactive set-aside account (see above) carries no login-expiry marker,
+  `loginExpiresAt` key or expiry note, here, in `list --json` or in the TUI.
+  Its stored credential is another account's, so that expiry says nothing
+  about this account. An active set-aside account keeps the live login's
+  expiry.
+
+`cswap login --check` lists the accounts that need a login, and `cswap login`
+signs them in again (see `cswap login`).
+
 ### Files
 
 Reads `sequence.json`, per-account `configs/` and `credentials/`, and
@@ -189,6 +237,7 @@ Present only when applicable (additive, schemaVersion 1):
 | `usageFetchedAt` | string (ISO-8601 UTC) | `usage` is non-null and the measurement time is known. |
 | `usageAgeSeconds` | number | Emitted with `usageFetchedAt`. |
 | `setAside` | object | The account is set aside. The object is the roster's verdict verbatim: `reason` (`foreign-token`), `ownerEmail`, `ownerOrg` (the token owner's organization UUID), `fingerprint` (the credential fingerprint the verdict was reached on, never a token), `at` (when it was written) and `via` (`profile`). |
+| `loginExpiresAt` | string (ISO-8601 UTC) | The login's hard expiry is known (see Login expiry above). Second precision, `Z` suffix. The active row's value comes from the live login. Present whether or not `usage` is. Absent on an inactive set-aside row, whose stored credential is another account's. |
 
 The `usageStatus` enumeration:
 
@@ -198,7 +247,7 @@ The `usageStatus` enumeration:
 | `token_expired` | The OAuth token is expired. |
 | `api_key` | The account authenticates with an API key (no OAuth quota). |
 | `keychain_unavailable` | The macOS Keychain could not be read. |
-| `relogin_required` | The account must be logged in again. |
+| `relogin_required` | The account must be logged in again: its refresh token is dead, or (inactive accounts only) its login is past its hard expiry. `cswap login` signs an inactive account in again; the active account is renewed with `/login` in Claude Code, then `cswap add`. |
 | `no_credentials` | No stored credentials. |
 | `set_aside` | An inactive set-aside account; not fetched. |
 | `shared_token` | An inactive account holding a token another login also holds; not fetched or refreshed. |
@@ -264,6 +313,17 @@ Reports the current default login (the account Claude Code will use) and the
 number of managed accounts. When the live account is not one cswap manages, the
 active record is reported as unmanaged.
 
+When the live account is managed and its login's hard expiry (see `cswap list`)
+is within the warn window or has passed, a dim line follows the account count:
+
+```
+  Login expires in 4d — renew with /login in Claude Code, then cswap add
+  Login expired 1d ago — renew with /login in Claude Code, then cswap add
+```
+
+`cswap login` does not sign in the live account, so the line gives Claude Code's
+own `/login` as the way to renew it.
+
 ### Files
 
 Reads `sequence.json`, the live `~/.claude.json` (or a custom `CLAUDE_CONFIG_DIR`
@@ -291,8 +351,10 @@ The `<active-object>` always contains: `number` (int, or `null` for an
 unmanaged live account), `email`, `organizationName`, `organizationUuid`,
 `isOrganization`, `managed` (bool), `usageStatus` (same enum as `list`), and
 `usage` (object or `null`). The same additive keys `list` emits per row —
-`alias`, `atLimit`, `limitingWindows`, `usageFetchedAt`, `usageAgeSeconds` —
-appear here under the same conditions. The active account never reads
+`alias`, `atLimit`, `limitingWindows`, `usageFetchedAt`, `usageAgeSeconds`,
+`loginExpiresAt` — appear here under the same conditions. `loginExpiresAt` is
+the live login's expiry; it is omitted when that is unknown, even if the
+account's stored copy records one. The active account never reads
 `set_aside` or `shared_token`: those values are only put on inactive rows.
 
 ### Errors
@@ -505,10 +567,23 @@ sets a short display name at the same time.
 When the current login's identity `(email, organizationUuid)` already belongs to
 a managed account and no `--slot` is given, `add` refreshes that account's
 stored credentials and config in place rather than allocating a second slot, and
-reports `Updated credentials for Account <n> (<email> [<tag>]).`. This is the
-supported way to repair an account whose refresh token has died (`usageStatus:
-relogin_required`): log in with the account in Claude Code, then re-run
-`cswap add`. The refresh also clears any `cswap auto` quarantine on that slot.
+reports `Updated credentials for Account <n> (<email> [<tag>]).`. This is how
+the live account is renewed when its login nears or passes its hard expiry:
+`/login` in Claude Code, then `cswap add`. An inactive account whose refresh
+token has died or whose login has expired (`usageStatus: relogin_required`) is
+easier to repair with `cswap login <n>`, which does the same refresh in place
+without touching the live login. The refresh also clears any `cswap auto`
+quarantine on that slot.
+
+An API-key account (`kind: api_key`, see `cswap add-token`) is never refreshed
+by an OAuth login. When the identity being added is already held by an API-key
+account, `add` refuses (`ValidationError`, exit 1) before it reads or writes
+anything, and the stored key is kept:
+
+```
+Account <n> (<email>) is an API-key account; an OAuth login cannot refresh it.
+Replace its key with 'cswap add-token', or remove the account first.
+```
 
 Any add that stores a credential in a slot, new or refreshed, also drops that
 slot's poll schedule, failure backoff and dead-token state, so the slot is
@@ -517,7 +592,10 @@ fetched again on the next poll. Without this, a slot whose old reading said
 on screen until that fetch replaces it.
 
 To add an account without disturbing the default login (and every Claude Code
-session using it), log in under a throwaway config dir and add from there:
+session using it), run `cswap login` and choose `n` (see `cswap login`). It
+signs in under a throwaway profile of its own and deletes that profile
+afterwards. To do the same by hand, log in under a throwaway config dir and add
+from there:
 
 ```
 d=$(mktemp -d)
@@ -638,7 +716,9 @@ in place.
 
 An invalid alias raises `ConfigError` (exit 1). A missing or unreadable Claude
 config raises `ConfigError` (`Claude config file not found`,
-`Permission denied reading Claude config`, or a wrapped read error).
+`Permission denied reading Claude config`, or a wrapped read error). An
+OAuth login whose identity an API-key account holds raises `ValidationError`
+(exit 1; see above).
 
 ### Example (illustrative — requires a current Claude Code login to snapshot)
 
@@ -1956,8 +2036,11 @@ account holding another account's token should have had.
   service matches `Claude Code-credentials-` followed by exactly eight
   lower-case hex digits and whose account is the one Claude Code writes under
   (`$USER`, else the OS user name). It skips the hash of every directory under
-  `sessions/`, of every account's session profile path, and of the current
-  `CLAUDE_CONFIG_DIR`. It then reads each remaining item's credential, one at a
+  `sessions/`, of every account's session profile path, of the current
+  `CLAUDE_CONFIG_DIR`, and of every `cswap login` sign-in profile that is still
+  in use (see `cswap login`), so `--prune-keychain` cannot delete a login that
+  is being signed in. A profile left behind by a crashed `cswap login` is not
+  skipped, and its login is listed like any other. It then reads each remaining item's credential, one at a
   time. The scan never reads, writes or deletes Claude Code's default login
   (`Claude Code-credentials`) or cswap's own `claude-swap` items. A listing
   that fails, or an item that cannot be read, becomes a notice, and the rest of
@@ -2276,6 +2359,355 @@ foreign-token
 
 ---
 
+## cswap login
+
+### Synopsis
+
+```
+cswap login [<NUM|EMAIL|ALIAS>] [--sso] [--warn-days N] [--debug]
+cswap login --check [--json] [--warn-days N] [--debug]
+```
+
+### Options
+
+| Option | Type | Default | Constraints |
+|--------|------|---------|-------------|
+| `NUM\|EMAIL\|ALIAS` | positional | none (menu) | At most one. Not with `--check`. |
+| `--check` | flag | off | List the accounts that need a login and exit. Needs no terminal. |
+| `--json` | flag | off | Requires `--check`. |
+| `--warn-days N` | int | `$CSWAP_LOGIN_WARN_DAYS`, else 7 | 0–90. Also `--warn-days=N`. |
+| `--sso` | flag | off | Passed to `claude auth login`. Not with `--check`. |
+| `--debug` | flag | off | — |
+
+### Description
+
+Signs a managed account in again without touching the live login. A login
+dies when its hard expiry passes (see Login expiry under `cswap list`) or when
+its refresh token is revoked. The only repair used to be logging Claude Code
+itself in as that account and running `cswap add`, which replaced the live
+login for every running session. `cswap login` runs Claude Code's sign-in in a
+throwaway profile instead and saves the result as the account's stored
+credential. The live login, the roster's active account and running sessions
+are not changed. Use it for inactive accounts; renew the live account with
+`/login` in Claude Code, then `cswap add`.
+
+The interactive form needs a terminal on both stdin and stdout, and `claude`
+on `PATH`. It is refused on Windows. `--check` has none of these requirements.
+
+**One round.** Each sign-in attempt:
+
+1. Creates a sign-in profile, `<backup_root>/login-tmp/r-<digits>/`, holding
+   `cfg/` and `work/`. All three directories are mode 0700.
+2. Prints
+
+   ```
+   Opening Claude Code's sign-in for <email> in a throwaway profile.
+   Your live login and running sessions are not touched.
+   ```
+
+3. Runs `claude auth login`, with `--email <email>` when an account was named
+   or chosen and `--sso` when given. The environment has
+   `CLAUDE_CONFIG_DIR=<profile>/cfg` and the authentication-override variables
+   removed (see ENVIRONMENT), and the working directory is `<profile>/work`,
+   so a project `.claude/` in the current directory cannot run hooks or MCP
+   servers under the new login. `claude` owns the terminal until it exits.
+4. Reads the login `claude` left in the profile, whatever its exit status. The
+   identity and config come from `cfg/.config.json` when present, else
+   `cfg/.claude.json`. On macOS the credential comes from the Keychain item
+   `Claude Code-credentials-<hash>`, where `<hash>` is the first 8 hex digits
+   of the SHA-256 of the `cfg` path. If that item is absent or the Keychain
+   is unusable, it comes from `cfg/.credentials.json`, which is the only
+   source on other platforms. If the Keychain was unusable, there is no such
+   file, and the config does carry the signed-in identity, the round fails
+   with a `CredentialReadError`: `The sign-in completed, but its login could
+   not be read from the Keychain (<cause>) and it left no credentials file.
+   Nothing was saved.` It is not reported as a sign-in that did not complete,
+   and no retry is offered.
+5. Checks the login's identity (below), asking a question first where one is
+   needed. Nothing is written before the answer.
+6. Saves the login. This is the same operation as `cswap add`, with four
+   differences. It stores exactly the bytes read in step 4. It does not make
+   the account active. Under the backup-root lock it checks again that the
+   identity is still the one confirmed and, for a refresh, that the account
+   still holds it; an account removed or moved meanwhile is refused. And if
+   the profile endpoint answers 401 for an unexpired access token, the login
+   was revoked before it could be saved, and it is refused. `cswap add`'s other
+   refusals apply too (a token another account holds, a token owned by another
+   account, a set-aside account's own credential), worded for "the new login".
+   On success `cswap add`'s `Updated credentials for Account <n> …` or
+   `Added Account <n>: …` line is followed by a dim
+   `Login expires <YYYY-MM-DD> (in <Nd>).` when the expiry is known (the date
+   in local time).
+7. Deletes the profile (see Cleanup).
+
+If the profile holds no login, the round prints `No login found: the sign-in
+did not complete (claude exited <n>). Nothing was saved.`, where the exit
+status is included only when it is non-zero, and asks `Try again? [y/N]`. A
+login that is present is used even when `claude` exited non-zero. An API-key
+login (a managed key, a `primaryApiKey` in the config, or an `sk-ant-api`
+credential) is refused; use `cswap add-token`. A retry always starts in a new
+profile.
+
+**Choosing the account.**
+
+- **An account** (`cswap login 3`, an email or an alias). One round for that
+  account, with no further question when the sign-in matches it. Refused before
+  `claude` starts when the account is the live login, an API-key account, or
+  an identity two slots hold.
+- **A number with no account in it.** The login is added as a new account in
+  that slot after `Add <email> [<tag>] as Account <n>? [Y/n]`. No `--email` is
+  passed.
+- **An email or alias cswap does not know** is refused with
+  `AccountNotFoundError`, pointing at the menu's `n`.
+- **No argument.** The accounts that need a login (see `--check` below) are
+  listed as a menu. A number signs that account in. `n` signs in an account
+  cswap does not manage yet and asks `Add <email> [<tag>] as Account <n>?
+  [Y/n]` before adding it in the next free slot. `q`, or end of input, quits.
+  The live account is listed with `-` in place of a number and cannot be
+  chosen. After each round the menu asks `Another login? [y/N]`. A corrupt or
+  unreadable `sequence.json` is refused before each listing, with nothing
+  listed, asked or started.
+
+**Identity rules.** Once the sign-in is read:
+
+- **The live account is refused on every path**, including `n`. Its stored
+  copy is overwritten by the live login at the next switch away, so a second
+  login saved into it would be lost, and the live login itself belongs to
+  Claude Code. The refusal says to use `/login` in Claude Code and then
+  `cswap add`, or to switch to another account first and then run
+  `cswap login <n>`.
+- **An identity held by two or more slots is refused.** Remove the duplicate
+  first.
+- **A different account than the one asked for.** The round asks:
+
+  ```
+  Logged in as bob@example.com [personal], not alice@corp.com [Corp].
+    r) retry as alice@corp.com (sign out of bob@example.com in the browser first)
+    a) refresh Account 5 (bob@example.com [personal]) with this login instead
+    q) discard this login
+  ```
+
+  `q` discards the login; from the menu, it ends only that round. When the
+  login is not managed, `a` reads `add <email> [<tag>] as a new account
+  (Account <k>) instead`. The same email in a different organization is a
+  different account: the header says so, and `a` is never worded as a refresh
+  of the account asked for. It adds the login as a new account, or, when that
+  other-organization identity is already managed in slot M, reads `refresh
+  Account M (...) with this login instead`. Signing out would only sign the
+  same user back in, so `r` reads `retry as <email> [<tag>] (choose that
+  organization when signing in)`:
+
+  ```
+  Logged in as alice@corp.com [Other]: the same email in a different organization than Account 3 (alice@corp.com [Corp]).
+    r) retry as alice@corp.com [Corp] (choose that organization when signing in)
+    a) add alice@corp.com [Other] as a new account (Account 6) instead
+    q) discard this login
+  ```
+
+  When an API-key account holds the login's identity, `a` is not offered: a
+  dim note says why, and the prompt is `Choose r or q: `.
+- **A numeric empty slot whose login is already managed** in slot M offers
+  only `a) refresh Account M with this login` or `q) discard this login and
+  quit`. `cswap login` never moves an account; the message gives the
+  `cswap move` command for that.
+- **`n` with a login that is already managed** asks `<email> [<tag>] is already
+  Account <m>. Refresh it with this login? [Y/n]`.
+- **A login whose identity an API-key account holds**, from `n` or a numeric
+  empty slot, is refused, because the only place to save it would be that
+  account and an OAuth login cannot refresh an API-key account (see
+  `cswap add`): `<email> [<tag>] is Account <n>, an API-key account; an OAuth
+  login cannot refresh it. Replace its key with 'cswap add-token', or remove
+  the account first. Nothing was saved.`
+
+**`--check`.** Lists the accounts that need a login, from one read of the
+stored state. It makes no network call and refreshes no token. A corrupt or
+unreadable `sequence.json` is an error (exit 1), never an empty list; an
+absent one lists nothing and exits 0. An account is
+listed when it has at least one of these reasons. Its row lists them in this
+order:
+
+| Reason | Condition | Menu wording |
+|--------|-----------|--------------|
+| `relogin_required` | The account reads `relogin_required` and its login has not expired: its refresh token is dead. | `re-login needed (refresh token dead)` |
+| `login_expired` | The login's known hard expiry, plus 2 minutes, has passed. It replaces `relogin_required` on the same row. | `login expired 2d ago` |
+| `no_credentials` | The account has no usable stored credential. | `no stored credentials` |
+| `set_aside` | The account is set aside (see `cswap list`). | `set aside: holds <owner>'s token` |
+| `shared_token` | Another login holds the account's token (see `cswap list`). | `shared token (another login holds this token)` |
+| `login_expiring` | The login expires within the warn window and has not expired. | `login expires in 3d` |
+
+API-key accounts are never listed. A set-aside account's stored credential is
+another account's, so its row carries no expiry reason and no expiry. An
+account whose session profile kept its usage readable (see Login expiry under
+`cswap list`) is still listed as `login_expired`, because its stored login is
+expired and a switch would install it. Rows with any reason other than
+`login_expiring` come first, by slot number. Then come the rows whose only
+reason is `login_expiring`, soonest expiry first, with ties by slot number.
+The live account is listed like any other.
+
+The warn window is `--warn-days`, else `CSWAP_LOGIN_WARN_DAYS`, else 7 days.
+`0` turns `login_expiring` off; the other reasons are unaffected. The window
+affects only what is listed and marked: it never changes what is fetched or
+switched to.
+
+**Cleanup.** Every sign-in profile is deleted when its round ends: on success,
+on a refusal or error, on a retry or quit, on Ctrl-C at a cswap prompt, and on
+SIGHUP or SIGTERM. On macOS the profile's Keychain items go with it:
+
+- After a successful save, the `Claude Code-credentials-<hash>` item is deleted
+  only if it still holds the bytes that were saved. If it has changed, it is
+  left in place with the warning `The sign-in's Keychain login changed after
+  cswap read it, so it was left in place; 'cswap doctor --keychain' lists it.`
+- On every other path the item is deleted if present.
+- The managed-key item `Claude Code-<hash>` is deleted if present.
+
+These items are addressed only through the hash of a profile path cswap
+created. Each round holds a lock on `<profile>/owner.lock` while it runs. A
+profile whose lock nobody holds was left by a crashed or killed `cswap login`.
+The next interactive `cswap login` deletes such profiles, and their Keychain
+items, before it does anything else, and prints `Discarded <n> leftover
+sign-in profile(s) from an interrupted cswap login.` A leftover is never
+offered for adding. On Linux and WSL a leftover profile keeps its login in a
+plaintext `cfg/.credentials.json`, in a 0700 directory, until that sweep.
+
+**Signals.** While `claude` runs, Ctrl-C belongs to it. cswap catches and
+drops the SIGINT, so that it can read and delete the profile afterwards. Ctrl-C
+at one of cswap's own prompts cancels as usual: the profile is deleted and
+cswap exits 130. A SIGHUP or SIGTERM while a sign-in profile exists silences
+cswap's output, sends SIGTERM to `claude`, waits up to 3 seconds and then kills
+it, deletes the profile, and exits 129 (SIGHUP) or 143 (SIGTERM). If the
+signal arrives before `claude` has started, `claude` is never started. A
+`claude` that is killed may leave the terminal in raw mode; cswap does not
+restore it.
+
+### Files
+
+Reads `sequence.json`, every account's stored credential, the live
+`~/.claude.json` (or the honoured `CLAUDE_CONFIG_DIR` one), `cache/usage.json`,
+and the session profile of an inactive account whose login has expired. The
+menu and `--check` also read the live credential, for the live account's row.
+It never writes the live login. The interactive form
+also creates and deletes `<backup_root>/login-tmp/` entries: the creation
+lock `login-tmp/.lock` and each profile `login-tmp/r-<digits>/` with its
+`owner.lock`, `cfg/` and `work/`. It reads the profile, writes the account's
+record in `sequence.json`, its `configs/` and `credentials/` files (or the
+macOS Keychain service `claude-swap`) and its row in `cache/usage.json`, and
+on macOS deletes the profile's Keychain items. `--check` creates no profile.
+
+### Exit status
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success. `--check`: no account needs a login. The menu: no round failed, including when the user quit or declined. |
+| `1` | A handled error, or a named account that was not signed in (the reason is already printed). The menu: at least one round ended in an error. `--check`: a corrupt or unreadable `sequence.json`. |
+| `2` | A usage error, or the interactive form without a terminal. |
+| `4` | `--check`: at least one account needs a login. |
+| `129`, `143` | Terminated by SIGHUP or SIGTERM during a round. |
+| `130` | Interrupted by SIGINT at a cswap prompt. |
+
+### Output
+
+The interactive form writes its prompts and messages to stdout and the errors
+of a menu round to stderr.
+
+The `--check` human output is one line per account, its columns aligned: the
+slot, `<email> [<tag>]` (with `(active)` on the live account), the reasons
+joined by commas, and the expiry in ISO-8601 UTC when known. With nothing to
+list it prints `No account needs a login.`
+
+With `--check --json`, exactly one indented JSON document is written to stdout:
+
+```
+{
+  "schemaVersion": 1,
+  "warnDays": <int>,
+  "needsLogin": [ <row>, ... ]
+}
+```
+
+`warnDays` is the window used. `needsLogin` is in the order above and is `[]`
+when nothing needs a login. A `<row>` holds `number` (int), `email`,
+`organizationName`, `organizationUuid`, `active` (bool) and `reasons` (array
+of the codes above). It also holds `alias` when one is set, and
+`loginExpiresAt` (ISO-8601 UTC, the same format as `list --json`) when the
+expiry is known.
+
+### Errors
+
+| Message | Exit |
+|---------|------|
+| `unrecognized arguments: <tok>` (an unknown flag or a second account) | 2 |
+| `argument --json: requires --check` | 2 |
+| `argument --check: not allowed with an account argument` | 2 |
+| `argument --sso: not allowed with --check` | 2 |
+| `argument --warn-days: expected one argument` | 2 |
+| `argument --warn-days: login warn days <n> is outside 0-90`, or `… is not a whole number of days` | 2 |
+| `cswap login needs an interactive terminal. To list accounts that need a login: cswap login --check` | 2 |
+| `cswap login is not supported on Windows. …` (`SessionError`) | 1 |
+| `Claude Code ('claude') was not found on PATH. …` (`SessionError`) | 1 |
+| `No account found with identifier: <id>. …` (`AccountNotFoundError`) | 1 |
+| `<email> [<tag>] is the live login, which cswap login never touches. …` (`ValidationError`) | 1 |
+| `<email> [<tag>] is held by more than one account (<slots>). …` (`ConfigError`) | 1 |
+| `Account <n> (<email>) is an API-key account; …`, `<email> [<tag>] is Account <n>, an API-key account; an OAuth login cannot refresh it. …` and `This sign-in produced an API-key login, …` (`ValidationError`) | 1 |
+| `The sign-in completed, but its login could not be read from the Keychain (<cause>) and it left no credentials file. Nothing was saved.` (`CredentialReadError`, macOS) | 1 |
+| Corrupt or unreadable `sequence.json` (`ConfigError`, names the file and the repair/restart options) | 1 |
+| `The server rejected the new login's access token as unauthorized: …` (`ValidationError`) | 1 |
+| `Account <n> no longer holds <email>: it was removed while the login ran. …`, `<email> moved from Account <n> to Account <m> while the login ran. …` (`ConfigError`) | 1 |
+
+The terminal refusal is checked before Windows, and before anything reads
+stdin, so piped input is never consumed. Usage errors are written to stderr as
+plain text. A handled error prints `Error: <message>` on stderr, or the JSON
+error envelope on stdout under `--check --json`. In the menu, an error ends
+only that round.
+
+### Example (illustrative — requires an interactive terminal and Claude Code)
+
+```
+$ cswap login
+Accounts that need a login:
+  1)  3  alice@corp.com [Corp]       re-login needed (refresh token dead)
+  2)  5  bob@example.com [personal]  login expired 2d ago
+  3)  7  carol@corp.com [Corp]       login expires in 3d
+  -   1  dave@corp.com [Corp]        login expires in 5d — active account: renew with /login in Claude Code, then 'cswap add'
+                                     (or switch to another account first, then 'cswap login 1')
+Choose 1-3, n = new account, q = quit: 2
+
+Opening Claude Code's sign-in for bob@example.com in a throwaway profile.
+Your live login and running sessions are not touched.
+... claude auth login runs ...
+Logged in as bob@example.com [personal].
+Updated credentials for Account 5 (bob@example.com [personal]).
+Login expires 2027-01-06 (in 30d).
+Another login? [y/N] n
+```
+
+Without a terminal:
+
+```
+$ cswap login --check
+3  alice@corp.com [Corp]          relogin_required
+5  bob@example.com [personal]     login_expired     2026-12-05T10:11:12Z
+7  carol@corp.com [Corp]          login_expiring    2026-12-10T09:00:00Z
+1  dave@corp.com [Corp] (active)  login_expiring    2026-12-12T09:00:00Z
+$ echo $?
+4
+```
+
+To list the slots that need a login in a script:
+
+```
+$ cswap login --check --json | jq -r '.needsLogin[] | select(.active | not) | .number'
+3
+5
+7
+```
+
+### See also
+
+`cswap add`, `cswap list`, `cswap doctor`,
+[JSON OUTPUT CONTRACT](#json-output-contract), and `docs/DESIGN.md` A30.
+
+---
+
 ## cswap tui
 
 ### Synopsis
@@ -2333,7 +2765,14 @@ the account currently signed in, `(disabled)` in the warning color for one
 held out of rotation, and `(set aside: holds <owner>'s token)` in the warning
 color for one `cswap doctor --fix` set aside (see `cswap list`). The account
 card carries the same set-aside marker. An inactive set-aside or shared-token
-account's card shows its usage note and no `last seen` line.
+account's card shows its usage note and no `last seen` line. The account card
+and the remove and refresh rows also carry `cswap list`'s login-expiry marker
+in the warning color, `(login expires in 5h)` or `(login expired 2d ago)`,
+under the same warn window (`CSWAP_LOGIN_WARN_DAYS`), and likewise omit it on
+an inactive set-aside account. The monitor's
+per-account rows do not carry it, because they are laid out without a clock;
+an inactive account whose login has expired shows the re-login note there
+instead.
 
 While the disable or remove submenu is open, the accounts monitor above it shows
 only the active account's card, without the per-account rows it shows on
@@ -2396,7 +2835,7 @@ emails differ in length. What IS shared, and laid out against the SAME
 width on every row, is how far the identity column as a WHOLE may narrow: a
 labeled row's own reason may narrow it only as far as the reason's own
 guaranteed floor requires, never by its full length: a single long reason
-(the re-login sentinel's note runs to 82 characters) narrowing the shared
+(the re-login sentinel's note runs to 71 characters) narrowing the shared
 column on behalf of its own full text would buy itself room out of every
 OTHER candidate's email, on the panel and the monitor alike. The floor a
 reason is guaranteed is its classifying first word plus a trailing
@@ -3045,6 +3484,7 @@ cswap reads the following environment variables.
 | `FORCE_COLOR` | When present, forces color on (unless `NO_COLOR` is also present). |
 | `TERM` | `TERM=dumb` disables color on a TTY. |
 | `GOBIN`, `GOPATH` | Consulted by `cswap upgrade` and the passive update notice to detect a `go install` layout. |
+| `CSWAP_LOGIN_WARN_DAYS` | The login-expiry warn window in days, 0–90 (default 7): a login whose hard expiry is at most this far away is marked `login expires in …` by `cswap list`, `cswap status` and the TUI, and is listed by `cswap login` (see Login expiry under `cswap list`). `0` turns that marker off; an expired login is still marked. An unset, empty, non-integer or out-of-range value means 7. `cswap login --warn-days` takes precedence. There is no settings key. |
 
 Color precedence: `NO_COLOR` present → off; else `FORCE_COLOR` present → on;
 else non-TTY → off; else `TERM=dumb` → off; else on. The result is computed once
@@ -3053,7 +3493,8 @@ per process and cached.
 **Authentication-override variables (scrubbed).** The following make `claude`
 bypass account OAuth. `cswap run` and `cswap env` scrub them from the prepared
 session environment (and `cswap env` emits an unset line for each one currently
-set, so the calling shell drops it too):
+set, so the calling shell drops it too), and `cswap login` scrubs them from the
+environment of the `claude auth login` it runs:
 
 - `ANTHROPIC_API_KEY`
 - `ANTHROPIC_AUTH_TOKEN`
@@ -3088,6 +3529,7 @@ Inside the backup root:
 | `configs/` | Per-account config snapshots, `.claude-config-<n>-<email>.json`. |
 | `credentials/` | Per-account credential files, `.creds-<n>-<email>.enc` (file backend). macOS stores these in the Keychain instead. |
 | `sessions/` | Per-account session-mode profiles, `<n>-<email>` (the `@` in the email replaced by `_`), created by `cswap run` / `cswap env`. |
+| `login-tmp/` | `cswap login`'s throwaway sign-in profiles, `r-<digits>/` (with `owner.lock`, `cfg/` and `work/`), and their creation lock `.lock`. Each profile is deleted when its round ends; one left by a crashed run is deleted by the next interactive `cswap login`. Mode 0700. |
 | `cache/usage.json` | Cached usage measurements. |
 | `cache/update_check.json` | Last passive update-check result (`{"timestamp": <epoch-seconds>, "data": <latest-version>}`). |
 | `claude-swap.log` | Rotating log file, 1 MB per file, 3 backups (`claude-swap.log.1`, `.2`, `.3`). |
@@ -3189,30 +3631,33 @@ of the match, the same as any other exhausted window (above).
 | `1` | A handled domain error (a `ClaudeSwitchError`: config, switch, session, credential, lock, transfer, or migration). Also printed for guidance-only `upgrade`. |
 | `2` | A usage error: an unknown flag, a bad value, a missing required argument, or an illegal flag combination (the argument-parser surface). |
 | `3` | `cswap auto --once` only: blocked — a switch was wanted but no viable target exists / all accounts exhausted. |
-| `4` | `cswap doctor` only: actionable findings remain. |
+| `4` | Findings remain: for `cswap doctor`, actionable findings; for `cswap login --check`, at least one account needs a login. No other command exits 4. |
 | `130` | Interrupted by SIGINT (Ctrl-C). |
 
 For `cswap auto --once` the status is the tick outcome: `0` switched, `1` error,
-`2` no action, `3` blocked. `cswap run` on success is replaced by the launched
+`2` no action, `3` blocked. `cswap login` exits `129` or `143` when a SIGHUP or
+SIGTERM ends a sign-in round (see SIGNALS). `cswap run` on success is replaced by the launched
 `claude` and exits with its status. `cswap menubar` always exits `1` in this
 build.
 
 ## JSON OUTPUT CONTRACT
 
 `--json` is accepted by `list`, `status`, `switch` (and `switch <id>`),
-`config list`, `config get`, and `doctor`; `cswap auto --json` emits JSONL. Every JSON
+`config list`, `config get`, `doctor`, and `login --check`; `cswap auto --json`
+emits JSONL. Every JSON
 payload carries `"schemaVersion": 1`.
 
-- **One document per command.** `list`, `status`, `switch`, `config`, and
-  `doctor` write exactly one indented (2-space) JSON document to stdout. The
-  `doctor` document is specified under `cswap doctor`; it carries credential
-  fingerprints, never a token.
+- **One document per command.** `list`, `status`, `switch`, `config`,
+  `doctor`, and `login --check` write exactly one indented (2-space) JSON
+  document to stdout. The `doctor` document is specified under `cswap doctor`;
+  it carries credential fingerprints, never a token. The `login --check`
+  document is specified under `cswap login`.
 - **JSONL for `auto`.** `cswap auto --json` writes one compact JSON object per
   event, one per line.
 - **Additive rule.** Under schemaVersion 1 the schema only grows: optional keys
   (`alias`, `disabled`, `atLimit`, `limitingWindows`, `usageFetchedAt`,
-  `usageAgeSeconds`, `setAside`, and the window sub-keys `resetsAt`, `countdown`,
-  `clock`)
+  `usageAgeSeconds`, `setAside`, `loginExpiresAt`, and the window sub-keys
+  `resetsAt`, `countdown`, `clock`)
   are present only when they apply and omitted otherwise; no existing key
   changes type or meaning. Consumers must ignore unknown keys and, for `auto`,
   unknown `event` kinds.
@@ -3239,8 +3684,9 @@ payload carries `"schemaVersion": 1`.
 
 | Signal | Effect |
 |--------|--------|
-| `SIGINT` (Ctrl-C) | Prints a dimmed cancellation note (to stderr under `--json`, otherwise stdout) and exits `130`. During `cswap auto` the note reads `Auto-switch stopped`; elsewhere `Operation cancelled`. |
-| `SIGTERM` | During the `cswap auto` loop, stops the loop cleanly and exits `0` (the systemd-stop path). Other commands take the default action. |
+| `SIGINT` (Ctrl-C) | Prints a dimmed cancellation note (to stderr under `--json`, otherwise stdout) and exits `130`. During `cswap auto` the note reads `Auto-switch stopped`; elsewhere `Operation cancelled`. While `cswap login` runs `claude auth login`, cswap catches and drops each SIGINT, leaving it to `claude`, which receives it from the same terminal; cswap keeps running so that it can delete the sign-in profile. |
+| `SIGTERM` | During the `cswap auto` loop, stops the loop cleanly and exits `0` (the systemd-stop path). While a `cswap login` sign-in profile exists, sends SIGTERM to `claude`, kills it after 3 seconds if it is still running, deletes the profile and exits `143`. Other commands take the default action. |
+| `SIGHUP` | While a `cswap login` sign-in profile exists, the same as SIGTERM, exiting `129`. Otherwise the default action. |
 
 ## COMPATIBILITY
 
@@ -3272,9 +3718,16 @@ payload carries `"schemaVersion": 1`.
     token the server says belongs to another account than the login's label.
     It also refuses to put back into a set-aside account, or onto one by
     `--slot`, the credential its verdict was reached on (see `cswap add`).
+    And it refuses to refresh an API-key account with an OAuth login;
+    claude-swap (Python) overwrites the key and keeps `kind: api_key`.
   - A switch keeps a personal account's login it cannot attribute to the
     outgoing account out of the outgoing slot (see `cswap switch`); claude-swap
     (Python) backs it up into that slot.
+  - `cswap login` is provided; it has no claude-swap (Python) counterpart. The
+    `loginExpiresAt` key of `list --json` and `status --json`, the login-expiry
+    markers, and the `relogin_required` status of an inactive account whose
+    login has expired are Go-only. claude-swap (Python) does not read the
+    login's expiry.
   - `cswap list` / `cswap status` (human and `--json`) and the TUI surface an
     at-limit marker that folds in the per-model weekly windows configured by
     `autoswitch.model`. The additive `--json` fields `atLimit` and
@@ -3325,15 +3778,15 @@ payload carries `"schemaVersion": 1`.
   `identity-conflict` (the stored credential now authenticates as a different
   account or organization); the `account-quarantined` event carries the slot
   `number`, `email`, and this `reason`, and its human line is `Account-<n>
-  (<email>) quarantined: <reason>. Log in with it and run 'cswap --add-account
-  --slot <n>' to recover.` The state persists in `autoswitch_state.json`.
+  (<email>) quarantined: <reason>. Run 'cswap login <n>' to recover.` The state
+  persists in `autoswitch_state.json`.
   Quarantine affects only `cswap auto`; a direct `cswap switch <n>` still
   activates a quarantined account. A quarantine is released automatically at the
   next real tick once the slot's recorded email changes (`account-replaced`) or
   its stored credential fingerprint changes (`credentials-replaced`) — which is
-  exactly what re-running `cswap add --slot <n>` (or `cswap add-token ... --slot
-  <n>`) after logging the account back in produces; an `account-unquarantined`
-  event is then emitted.
+  exactly what `cswap login <n>` produces, as does re-running `cswap add --slot
+  <n>` (or `cswap add-token ... --slot <n>`) after logging the account back in;
+  an `account-unquarantined` event is then emitted.
 - **Passive update notice.** After most commands, a muted one-line update notice
   may be printed to stderr when a newer release is known. It is suppressed in
   `--json` mode and after `purge` and `upgrade`, and it never affects the exit

@@ -3,6 +3,7 @@ package jsonout
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
 )
@@ -206,5 +207,23 @@ func TestRound1BankersMatchesPython(t *testing.T) {
 		if got := round1(c.in); got != c.want {
 			t.Errorf("round1(%v) = %v, want %v (Python round(x,1))", c.in, got, c.want)
 		}
+	}
+}
+
+// TestAccountRowLoginExpiresAt pins the optional loginExpiresAt key (DESIGN
+// A30): absent when the expiry is unknown, an ISO-8601 UTC seconds string when
+// known — and present on a usageless row, since it does not depend on usage.
+func TestAccountRowLoginExpiresAt(t *testing.T) {
+	if _, ok := AccountRow(1, "a@b.com", "", "", false, nil, RowOpts{})["loginExpiresAt"]; ok {
+		t.Error("row with unknown login expiry has a loginExpiresAt key")
+	}
+	// A non-UTC zone and sub-second precision both normalise away.
+	exp := time.Date(2027, 1, 6, 2, 11, 12, 987_000_000, time.FixedZone("PST", -8*3600))
+	row := AccountRow(1, "a@b.com", "", "", false, nil, RowOpts{LoginExpiresAt: &exp})
+	if row["loginExpiresAt"] != "2027-01-06T10:11:12Z" {
+		t.Errorf("loginExpiresAt = %#v, want 2027-01-06T10:11:12Z", row["loginExpiresAt"])
+	}
+	if got := LoginExpiryFields(nil); len(got) != 0 {
+		t.Errorf("LoginExpiryFields(nil) = %v, want empty", got)
 	}
 }

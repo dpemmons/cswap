@@ -17,6 +17,11 @@ package reporting
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
 	"git.dpemmons.com/dpemmons/cswap/internal/keychain"
@@ -48,6 +53,9 @@ func init() {
 // is absent. It is read for every row, active included; what the active row may
 // NOT carry is the set-aside usage sentinel (staticUsageSentinel).
 //
+// The login's hard expiry is not a field: AccountInfo.LoginExpiresAt derives it
+// from Creds on demand (DESIGN A30), so every hand-built row carries it too.
+//
 // SharedToken marks an INACTIVE slot whose credential the live login, or a slot
 // under a different label, also holds (store.SharedTokenSlots, DESIGN A29).
 // Derived on every BuildAccountsInfo, never persisted, and never true on the
@@ -64,6 +72,70 @@ type AccountInfo struct {
 	KeychainUnavailable bool
 	SetAside            *store.SetAside
 	SharedToken         bool
+}
+
+// LoginWarnDaysEnv names the environment variable that sets the login-expiry
+// warn window in days (DESIGN A30). There is deliberately no settings key.
+const LoginWarnDaysEnv = "CSWAP_LOGIN_WARN_DAYS"
+
+// DefaultLoginWarnDays and MaxLoginWarnDays bound the warn window: a login
+// whose hard expiry is at most this many days away is flagged "login expires in
+// …"; 0 turns the warning off (an expired login is still flagged).
+const (
+	DefaultLoginWarnDays = 7
+	MaxLoginWarnDays     = 90
+)
+
+// LoginWarnDays resolves the login-expiry warn window from $CSWAP_LOGIN_WARN_DAYS,
+// falling back to DefaultLoginWarnDays when it is unset, empty, not an integer,
+// or outside 0–MaxLoginWarnDays (DESIGN A30). A command-line --warn-days, where
+// a command offers one, takes precedence over this and is validated with
+// ParseLoginWarnDays. Display only: the window never changes what is fetched or
+// switched to.
+func LoginWarnDays() int {
+	v, ok := os.LookupEnv(LoginWarnDaysEnv)
+	if !ok {
+		return DefaultLoginWarnDays
+	}
+	n, err := ParseLoginWarnDays(v)
+	if err != nil {
+		return DefaultLoginWarnDays
+	}
+	return n
+}
+
+// ParseLoginWarnDays parses a warn-window value: a base-10 integer in
+// 0–MaxLoginWarnDays, surrounding space ignored. It is the one range rule the
+// environment variable and any --warn-days flag share.
+func ParseLoginWarnDays(v string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0, fmt.Errorf("login warn days %q is not a whole number of days", v)
+	}
+	if n < 0 || n > MaxLoginWarnDays {
+		return 0, fmt.Errorf("login warn days %d is outside 0-%d", n, MaxLoginWarnDays)
+	}
+	return n, nil
+}
+
+// loginExpiryMarker is the one wording of a login's hard-expiry state (DESIGN
+// A30): "login expired <age> ago" once oauth.LoginExpiredAt holds (whatever the
+// window), "login expires in <countdown>" while the expiry is at most warnDays
+// days away (never when warnDays ≤ 0), and "" otherwise or when the expiry is
+// unknown (nil). AccountSnapshot.LoginExpiryMarker, the human list, and the
+// status line all render through here.
+func loginExpiryMarker(expiresAt *time.Time, now time.Time, warnDays int) string {
+	if expiresAt == nil {
+		return ""
+	}
+	if oauth.LoginExpiredAt(*expiresAt, now) {
+		return "login expired " + oauth.LoginCountdown(now.Sub(*expiresAt)) + " ago"
+	}
+	remaining := expiresAt.Sub(now)
+	if warnDays <= 0 || remaining > time.Duration(warnDays)*24*time.Hour {
+		return ""
+	}
+	return "login expires in " + oauth.LoginCountdown(remaining)
 }
 
 // FirstRunSetup, when non-nil, is invoked by ListAccounts in human mode when no

@@ -339,6 +339,21 @@ func (m *Manager) logWarnf(format string, a ...any) {
 
 // -- environment helpers -----------------------------------------------------
 
+// ChildEnv builds the environment for a claude child bound to configDir: a fresh
+// copy of environ with every AuthOverrideEnvVars entry removed and
+// CLAUDE_CONFIG_DIR set to configDir. It is the same construction the session
+// launch and the auth-status probe use, exported for `cswap login` (DESIGN
+// A30), whose `claude auth login` child must sign in to its throwaway profile
+// rather than inherit an override that bypasses account OAuth.
+//
+// environ is never modified, so the caller's (and cswap's own) environment is
+// untouched. configDir is used byte-for-byte — never cleaned or resolved — since
+// Claude Code derives the profile's Keychain service name from the exact
+// string, and the caller recomputes that name from the same string.
+func ChildEnv(environ []string, configDir string) []string {
+	return setEnvVar(scrubEnv(environ, AuthOverrideEnvVars), "CLAUDE_CONFIG_DIR", configDir)
+}
+
 func envKey(entry string) string {
 	if i := strings.IndexByte(entry, '='); i >= 0 {
 		return entry[:i]

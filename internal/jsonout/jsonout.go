@@ -193,6 +193,25 @@ func UsageFreshnessFields(fetchedAt *float64, ageS *float64) map[string]any {
 	return fields
 }
 
+// LoginExpiryFields returns the additive loginExpiresAt field — the login's hard
+// expiry (claudeAiOauth.refreshTokenExpiresAt) as an ISO-8601 UTC string at
+// seconds precision, the same shape as usageFetchedAt (DESIGN A30). Following
+// the optional-key discipline (schemaVersion 1 is additive) the key is present
+// only when the expiry is known, and OMITTED when expiresAt is nil; it is
+// independent of usage, so a usageless or sentinelled row still carries it.
+func LoginExpiryFields(expiresAt *time.Time) map[string]any {
+	if expiresAt == nil {
+		return map[string]any{}
+	}
+	return map[string]any{"loginExpiresAt": isoUTCTime(*expiresAt)}
+}
+
+// isoUTCTime formats a time as UTC ISO8601 at seconds precision with a Z suffix,
+// truncating sub-second precision exactly as isoUTCSeconds floors.
+func isoUTCTime(t time.Time) string {
+	return isoUTCSeconds(float64(t.Unix()))
+}
+
 // isoUTCSeconds formats a Unix-seconds float as UTC ISO8601 at seconds precision
 // with a Z suffix (e.g. 2026-01-01T00:00:00Z).
 func isoUTCSeconds(unix float64) string {
@@ -227,11 +246,15 @@ type RowOpts struct {
 	// SetAside is the slot's setAside verdict object as the roster stores it
 	// ({reason, ownerEmail, ownerOrg, fingerprint, at, via}; DESIGN A29), or nil.
 	SetAside map[string]any
+	// LoginExpiresAt is the login's hard expiry (DESIGN A30), nil when unknown;
+	// it becomes the optional loginExpiresAt key (LoginExpiryFields).
+	LoginExpiresAt *time.Time
 }
 
 // AccountRow builds the account row map. alias is present only when non-empty;
 // disabled only when true; setAside only when the slot is set aside; freshness
-// fields only alongside a non-null usage.
+// fields only alongside a non-null usage; loginExpiresAt only when the login's
+// hard expiry is known (DESIGN A30).
 func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEntry any, opts RowOpts) map[string]any {
 	status, usage := UsageFields(usageEntry)
 	row := map[string]any{
@@ -264,6 +287,9 @@ func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEn
 		for k, v := range UsageFreshnessFields(opts.UsageFetchedAt, opts.UsageAgeS) {
 			row[k] = v
 		}
+	}
+	for k, v := range LoginExpiryFields(opts.LoginExpiresAt) {
+		row[k] = v
 	}
 	return row
 }

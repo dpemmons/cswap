@@ -9,7 +9,8 @@
 // refetched, a stale entry with a future nextPollAt served not refetched, the
 // owned-and-expired sentinel winning over a fresh stored entry). The 0.25s ·
 // idx fetch stagger keeps N accounts from bursting the endpoint in one instant
-// (spec 02§2 _FETCH_STAGGER_S).
+// (spec 02§2 _FETCH_STAGGER_S). Go-side, an inactive slot whose login is past
+// its hard expiry is sentinelled re-login-needed without a fetch (DESIGN A30).
 package reporting
 
 import (
@@ -23,6 +24,7 @@ import (
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
 	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
 	"git.dpemmons.com/dpemmons/cswap/internal/procdetect"
+	"git.dpemmons.com/dpemmons/cswap/internal/sessprofile"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 	"git.dpemmons.com/dpemmons/cswap/internal/usage"
 )
@@ -53,8 +55,9 @@ func CollectUsageEntries(s *store.Store, infos []AccountInfo, fetch map[string]b
 // user asked to refresh by name. They are reserved with usage.ReserveForced, so
 // a fresh reading, a parked poll plan or a failure backoff does not stop them;
 // every other account follows fetch exactly as before. Sentinel slots (dead
-// token, no credentials, an owned expired token, an API key) are never fetched,
-// forced or not: there is nothing a fetch could learn — and an inactive
+// token, no credentials, an owned expired token, an API key, an inactive login
+// past its hard expiry) are never fetched, forced or not: there is nothing a
+// fetch could learn — and an inactive
 // set-aside slot holds another account's token, and an inactive shared-token
 // slot one another holder relies on, which no fetch may touch.
 func collectUsageEntries(s *store.Store, infos []AccountInfo, fetch, force map[string]bool) map[string]usage.UsageEntry {
@@ -198,6 +201,18 @@ func UsageByAccount(s *store.Store) map[string]any {
 // that lineage out from under the other holder. It is sentinelled the same way.
 // The flag is derived inactive-only (store.SharedTokenSlots), which is where
 // the never-the-active-row rule for it lives.
+//
+// An INACTIVE slot whose stored login is past its hard expiry (claudeAiOauth.
+// refreshTokenExpiresAt plus oauth.LoginExpirySlack, DESIGN A30) is sentinelled
+// re-login-needed: its refresh token can only answer invalid_grant, so a fetch
+// would spend a doomed refresh, and the sentinel's nil headroom keeps the
+// auto-switch engine off the slot. It is derived, never persisted, so it lifts
+// the moment a fresh login lands in the backup. It is never put on the active
+// row (whose credential is the live login, which Claude Code owns), and it
+// yields to a same-identity session profile that still holds a live login the
+// fetch would use in place of the backup (sessionProfileHoldsLiveLogin: a
+// fresh access token, or a live session owning an expired one) — the fetch
+// reads that profile first, so the slot's usage is still readable.
 func staticUsageSentinel(s *store.Store, info AccountInfo) string {
 	if info.SetAside != nil && !info.IsActive {
 		return jsonout.UsageSetAside
@@ -214,6 +229,9 @@ func staticUsageSentinel(s *store.Store, info AccountInfo) string {
 		}
 		return jsonout.UsageNoCredentials
 	}
+	if !info.IsActive && oauth.LoginExpired(info.Creds, s.Clk.Now()) && !sessionProfileHoldsLiveLogin(s, info) {
+		return jsonout.UsageReloginRequired
+	}
 	if info.IsActive {
 		// Owned + locally expired must stay visible even when the fetch is gated:
 		// only an owner (Claude Code / live session) may refresh this credential,
@@ -226,6 +244,41 @@ func staticUsageSentinel(s *store.Store, info AccountInfo) string {
 		}
 	}
 	return ""
+}
+
+// sessionProfileHoldsLiveLogin reports whether the slot's session profile holds
+// a login of this slot's own identity that is not past its hard expiry (an
+// OAuth credential with an access token whose refreshTokenExpiresAt is unknown
+// or still ahead, DESIGN A30) AND that the inactive fetch path
+// (fetchAccountUsage) would actually use instead of the backup: its access
+// token is still fresh, or, once that has expired, a live session owns the
+// profile (the fetch then answers token_expired without refreshing anything).
+// An expired-access-token profile with no live session does not count, because
+// the fetch falls through to the backup, whose login is dead, and would spend
+// the doomed refresh the sentinel exists to prevent. The profile is read
+// strictly read-only through the same reader the fetch uses, and a profile an
+// in-session /login re-pointed at another account
+// (sessprofile.SessionIdentityDrifted) does not count, because the fetch would
+// not use it either. Called only once the backup's login has expired, so the
+// common path pays no profile read.
+func sessionProfileHoldsLiveLogin(s *store.Store, info AccountInfo) bool {
+	dir := s.SessionDir(strconv.Itoa(info.Number), info.Email)
+	creds, ok := sessprofile.ReadSessionCredentials(reportKC, dir)
+	if !ok || sessprofile.SessionIdentityDrifted(dir, info.Email, info.OrgUUID) {
+		return false
+	}
+	if oauth.ExtractAccessToken(creds) == "" {
+		return false
+	}
+	now := s.Clk.Now()
+	if oauth.LoginExpired(creds, now) {
+		return false
+	}
+	// The fetch uses the profile only while its access token is fresh, or, once
+	// expired, while a live session owns it (it then answers token_expired with
+	// no refresh). Otherwise it falls through to the expired backup.
+	return !oauth.IsOAuthTokenExpired(oauth.ExtractOAuthData(creds)["expiresAt"], now) ||
+		len(s.LiveSessionPidsFor(strconv.Itoa(info.Number), info.Email)) > 0
 }
 
 // runUsageFetches fetches the given accounts in parallel, staggering each start

@@ -88,6 +88,7 @@ func buildListPayload(s *store.Store, infos []AccountInfo, entries map[string]us
 				AtLimit:         atLimit,
 				LimitingWindows: limiting,
 				SetAside:        setAsideJSON(info.SetAside),
+				LoginExpiresAt:  info.LoginExpiresAt(),
 			},
 		))
 	}
@@ -130,12 +131,14 @@ func setAsideJSON(a *store.SetAside) map[string]any {
 }
 
 // renderAccounts prints the human account list to w (spec 02§11). Rows carry the
-// alias-first label, the org tag, and active/disabled/set-aside markers; usage lines are
+// alias-first label, the org tag, and active/disabled/set-aside markers, then the
+// yellow login-expiry marker (DESIGN A30, warn window from LoginWarnDays); usage lines are
 // indented 5 spaces; duplicate/lockstep warnings follow (unclaimed credentials
 // are deliberately not shown); then the running-instances block.
 func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries map[string]usage.UsageEntry, showTokenStatus bool) {
 	data, _ := s.ReadSequence()
 	models := configuredModels(s)
+	now, warnDays := s.Clk.Now(), LoginWarnDays()
 	fmt.Fprintln(w, printer.Bolded("Accounts:"))
 	for i, info := range infos {
 		num := strconv.Itoa(info.Number)
@@ -154,6 +157,9 @@ func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries ma
 		if info.SetAside != nil {
 			markers += " " + printer.Yellowed(info.SetAside.Marker())
 		}
+		if mk := loginExpiryMarker(info.LoginExpiresAt(), now, warnDays); mk != "" {
+			markers += " " + printer.Yellowed("("+mk+")")
+		}
 		if mk := atLimitMarker(entries[num].DecisionValue(), models); mk != "" {
 			markers += " " + mk
 		}
@@ -162,7 +168,7 @@ func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries ma
 			fmt.Fprintf(w, "     %s\n", line)
 		}
 		if showTokenStatus {
-			if ts, ok := oauth.BuildTokenStatus(info.Creds, s.Clk.Now()); ok && ts != "" {
+			if ts, ok := oauth.BuildTokenStatus(info.Creds, now); ok && ts != "" {
 				fmt.Fprintf(w, "     %s %s\n", printer.Dimmed("•"), printer.Muted(ts))
 			}
 		}

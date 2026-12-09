@@ -28,12 +28,15 @@ const usageAgeNoteS = usage.ServeTTLS
 
 // sentinelNotes maps a sentinel state to its human note; the fallback is the raw
 // sentinel string (spec 02§11.1 SENTINEL_NOTES). The same wording is rendered by
-// the TUI so both surfaces describe a state identically.
+// the TUI so both surfaces describe a state identically. The re-login note names
+// both causes of that state — a dead refresh token and a login past its hard
+// expiry (DESIGN A30) — and points at `cswap login`, which lists the account and
+// says how to renew it (the active account included, which it will not log in).
 var sentinelNotes = map[string]string{
 	jsonout.UsageTokenExpired:        "token expired — Claude Code refreshes the active account",
 	jsonout.UsageAPIKey:              "API key (no quota)",
 	jsonout.UsageKeychainUnavailable: "keychain unavailable — locked or in use; try again",
-	jsonout.UsageReloginRequired:     "re-login needed — refresh token dead; log in with Claude Code, then run: cswap add",
+	jsonout.UsageReloginRequired:     "re-login needed — login expired or refresh token dead; run: cswap login",
 	jsonout.UsageSetAside:            "set aside — holds another account's token; not fetched or switched to",
 	jsonout.UsageSharedToken:         "shared token — another login holds this token; not fetched or refreshed",
 }

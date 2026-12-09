@@ -70,6 +70,8 @@ func run(prog string, argv []string, s ioStreams, stdinTTY, stdoutTTY bool) int 
 			return moveCommand(prog, argv[1:], s)
 		case "doctor":
 			return doctorCommand(prog, argv[1:], s)
+		case "login":
+			return loginCommand(prog, argv[1:], s, stdinTTY, stdoutTTY)
 		}
 	}
 

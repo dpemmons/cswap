@@ -32,10 +32,19 @@
 // The access token is never refreshed here: an expired one is simply not
 // checked. The live credential is Claude Code's, and a refresh would consume the
 // generation it holds (DESIGN A29).
+//
+// The credential checked is the add's Source's (source.go, DESIGN A30): the live
+// login for `cswap add`, read at the same moment as before, or `cswap login`'s
+// snapshot. The same single profile call also answers AddOptions.
+// RefuseUnauthorized: a 401 for an unexpired access token is a login revoked
+// before it could be saved, and that caller refuses it. Every refusal names the
+// login through the source's wording, so a snapshot is never called "the
+// current login".
 package lifecycle
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
@@ -46,20 +55,24 @@ import (
 
 // liveOwner is what the pre-lock profile call learned: the fingerprint of the
 // credential it checked, and the owner the server named. The zero value — no
-// owner — is "no evidence", and every check against it passes.
+// owner — is "no evidence", and every check against it passes. unauthorized
+// records that the server answered 401 for an unexpired access token, which
+// only rejectUnauthorized consults (DESIGN A30).
 type liveOwner struct {
-	fingerprint string
-	owner       *ownership.Identity
+	fingerprint  string
+	owner        *ownership.Identity
+	unauthorized bool
 }
 
-// profileLiveOwner reads the live credential and asks the profile endpoint who
-// owns its access token. Must not be called with any lock held. Every outcome
-// other than ProfileOK returns the zero liveOwner (fail open).
-func profileLiveOwner(s *store.Store) liveOwner {
+// profileSourceOwner reads the source's credential and asks the profile
+// endpoint who owns its access token. Must not be called with any lock held.
+// Every outcome other than ProfileOK returns no owner (fail open); a 401 is
+// additionally recorded for rejectUnauthorized.
+func profileSourceOwner(s *store.Store, src Source) liveOwner {
 	if s.OAuth == nil {
 		return liveOwner{}
 	}
-	live, _, err := s.Creds.ReadActive()
+	live, err := src.Credential()
 	if err != nil || live == "" {
 		// The locked read reports the failure properly; there is nothing to
 		// check here.
@@ -87,7 +100,7 @@ func profileLiveOwner(s *store.Store) liveOwner {
 		if s.Log != nil {
 			s.Log.Debugf("Live login owner check skipped: profile %s %s", res.Status, res.Detail)
 		}
-		return liveOwner{}
+		return liveOwner{fingerprint: *fp, unauthorized: res.Status == oauth.ProfileUnauthorized}
 	}
 	return liveOwner{
 		fingerprint: *fp,
@@ -95,12 +108,28 @@ func profileLiveOwner(s *store.Store) liveOwner {
 	}
 }
 
+// rejectUnauthorized refuses a login whose unexpired access token the profile
+// endpoint answered 401 for: the server no longer accepts it, so it was
+// revoked (signed out) before it could be saved, and storing it would file a
+// dead login under email (AddOptions.RefuseUnauthorized, DESIGN A30). Only a
+// 401 for a token that was actually profiled counts; an expired token, an
+// outage, a rate limit and a store with no OAuth client all proceed.
+func (lo liveOwner) rejectUnauthorized(email string, w addWording) error {
+	if !lo.unauthorized {
+		return nil
+	}
+	return cerr.Validation("The server rejected %s's access token as unauthorized: the login for %s "+
+		"was revoked or signed out before it could be saved. Nothing was saved; %s.",
+		w.subject, email, fmt.Sprintf(w.retryAs, email))
+}
+
 // reject refuses to save creds under email when the verified owner is a
-// different account. configText is the live ~/.claude.json read under the lock,
-// whose oauthAccount supplies the label's org and account uuid. It returns nil
-// when there is no verified owner, when the owner matches or the comparison is
-// inconclusive, and when the credential changed since a matching verdict.
-func (lo liveOwner) reject(creds, email, configText string) error {
+// different account. configText is the source's config text read under the
+// lock, whose oauthAccount supplies the label's org and account uuid. It
+// returns nil when there is no verified owner, when the owner matches or the
+// comparison is inconclusive, and when the credential changed since a matching
+// verdict. w names the login in the refusal.
+func (lo liveOwner) reject(creds, email, configText string, w addWording) error {
 	if lo.owner == nil {
 		return nil
 	}
@@ -111,16 +140,16 @@ func (lo liveOwner) reject(creds, email, configText string) error {
 		return nil
 	}
 	if fp := oauth.CredentialFingerprint(creds); fp == nil || *fp != lo.fingerprint {
-		return cerr.Validation("The current login says it is %s, but its token belonged to %s when it "+
+		return cerr.Validation("%s says it is %s, but its token belonged to %s when it "+
 			"was checked a moment ago, and the login has changed since. Nothing was saved. Re-run the "+
 			"command so the login that is there now is checked.",
-			describeIdentity(label), describeIdentity(*lo.owner))
+			capitalize(w.subject), describeIdentity(label), describeIdentity(*lo.owner))
 	}
-	return cerr.Validation("The current login's token belongs to %s, but the current login says it is "+
+	return cerr.Validation("%s's token belongs to %s, but %s says it is "+
 		"%s (%s). Saving it would file that account's token under %s's name, so nothing was saved. "+
-		"Log in again as %s and retry; 'cswap doctor' shows which account each slot's token belongs to.",
-		describeIdentity(*lo.owner), describeIdentity(label), strings.Join(res.Notes, ", "),
-		email, email)
+		"%s; 'cswap doctor' shows which account each slot's token belongs to.",
+		capitalize(w.subject), describeIdentity(*lo.owner), w.subject, describeIdentity(label),
+		strings.Join(res.Notes, ", "), email, capitalize(fmt.Sprintf(w.retryAs, email)))
 }
 
 // verifies reports whether the pre-lock profile call is positive evidence that

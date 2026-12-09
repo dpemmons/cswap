@@ -10,6 +10,7 @@ package reporting
 
 import (
 	"strconv"
+	"time"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/clock"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
@@ -58,6 +59,13 @@ type AccountSnapshot struct {
 	// RelevantWindows order (Go-side additive extension, DESIGN A15).
 	AtLimit         bool
 	LimitingWindows []string
+	// LoginExpiresAt is the login's hard expiry (claudeAiOauth.
+	// refreshTokenExpiresAt, DESIGN A30) read from the credential the row already
+	// held — the live login for the active account, the backup otherwise — or nil
+	// when unknown, and nil on an inactive set-aside row, whose backup holds
+	// another account's token (AccountInfo.LoginExpiresAt). LoginExpiryMarker
+	// renders it.
+	LoginExpiresAt *time.Time
 }
 
 // DisplayTag returns the org tag for display: the org name, or "personal".
@@ -72,6 +80,16 @@ func (a AccountSnapshot) SetAsideMarker() string {
 		return ""
 	}
 	return store.SetAside{OwnerEmail: a.SetAsideOwner}.Marker()
+}
+
+// LoginExpiryMarker is the row's login hard-expiry marker (DESIGN A30): "login
+// expires in 4d" inside the warnDays window, "login expired 2d ago" past the
+// expiry plus slack, "" otherwise or when the expiry is unknown. The human list,
+// the status line, the TUI card, and the dashboard menu notes all word the
+// state through this one rule (loginExpiryMarker), so they cannot disagree; the
+// caller supplies warnDays (LoginWarnDays, or a command's --warn-days).
+func (a AccountSnapshot) LoginExpiryMarker(now time.Time, warnDays int) string {
+	return loginExpiryMarker(a.LoginExpiresAt, now, warnDays)
 }
 
 // AccountsSnapshot is the coherent one-pass view of every managed account (spec
@@ -135,6 +153,7 @@ func snapshotOf(s *store.Store, infos []AccountInfo, entries map[string]usage.Us
 			RotationEligible: rotationEligible(data, switchable, disabled, isSetAside),
 			AtLimit:          atLimit,
 			LimitingWindows:  limiting,
+			LoginExpiresAt:   info.LoginExpiresAt(),
 		})
 	}
 	return &AccountsSnapshot{

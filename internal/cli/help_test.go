@@ -30,6 +30,8 @@ func TestHelpFlag(t *testing.T) {
 		"cswap alias <num|email>",
 		"cswap auto",
 		"cswap config",
+		"cswap login [num|email]", // DESIGN A30
+		"cswap login --check",
 		"--slot",
 		"--email",
 		"cswap run 2 -- --resume", // epilog example

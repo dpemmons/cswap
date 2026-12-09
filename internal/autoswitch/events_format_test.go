@@ -45,3 +45,18 @@ func TestEventJSONFloatsKeepTrailingDecimal(t *testing.T) {
 		t.Errorf("sleep JSON = %s, want it to contain \"seconds\":80.0", got)
 	}
 }
+
+// TestQuarantineEventHumanNamesCswapLogin pins the quarantine event's recovery
+// hint (DESIGN A30): it names `cswap login <n>` for the quarantined slot, and no
+// longer the legacy `cswap --add-account --slot` spelling, which made the user
+// replace their live login to recover an inactive slot.
+func TestQuarantineEventHumanNamesCswapLogin(t *testing.T) {
+	ev := QuarantineEvent{Ts: "2026-07-17T00:00:00Z", Number: "2", Email: "b@x", Reason: "invalid_grant"}
+	want := "Account-2 (b@x) quarantined: invalid_grant. Run 'cswap login 2' to recover."
+	if got := ev.Human(); got != want {
+		t.Errorf("Human() = %q, want %q", got, want)
+	}
+	if strings.Contains(ev.Human(), "--add-account") {
+		t.Errorf("Human() = %q still names --add-account", ev.Human())
+	}
+}

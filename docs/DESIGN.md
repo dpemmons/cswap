@@ -716,6 +716,26 @@ committed under `testdata/` to enforce data compatibility.
     when the resolved email differs from the outgoing label's (case-folded; an
     add-token placeholder label is no evidence), so the login is stashed
     instead. See A29.
+14. **An inactive account whose login is past its hard expiry is not fetched**
+    — the port spec has Python never read `claudeAiOauth.refreshTokenExpiresAt`,
+    so it fetches such an account, spends a refresh the server can only refuse,
+    and learns the login is dead from the `invalid_grant`. The Go `staticUsageSentinel` reads
+    the expiry and gives the slot the `relogin_required` sentinel without a
+    fetch, unless the slot's session profile still holds a live login of the
+    same identity whose access token the fetch would use (fresh, or owned by a
+    live session). The state is derived, never persisted, and never put on the
+    active row. See A30.
+15. **An OAuth login never refreshes an API-key account in place** — in
+    refresh-in-place (spec 01§5.1) Python has no kind check, so adding an OAuth
+    login whose identity an API-key account (`kind: api_key`) holds silently
+    overwrites the key with the OAuth credential and leaves the record marked
+    `api_key`. The Go `refreshInPlace` (`lifecycle/add.go`) refuses it, under
+    the roster lock and before any read or write, with a `ValidationError`:
+    `Account N (email) is an API-key account; an OAuth login cannot refresh
+    it. Replace its key with 'cswap add-token', or remove the account first.`
+    This is `add-token`'s `rejectCrossKindCollision` (spec 01§6.3) in the other
+    direction. It covers plain `cswap add` and every `cswap login` route. See
+    A30.
 
 ---
 
@@ -1777,7 +1797,7 @@ A SPAN row answers to (e) too, but the reason is a different one — not DATA
 outranking IDENTITY within the row, but one row's DATA never outranking
 every OTHER row's IDENTITY. The label column is SHARED: every row renders
 into the same `labelW`, so a message measured at its own full width would
-buy itself columns out of every other account's email — the 82-column
+buy itself columns out of every other account's email — the 71-column
 re-login sentinel note, sized that way, would narrow every healthy row's
 identity to make room for one unhealthy row's reason. So `tableWidth` weighs
 a SPAN row's demand on (e) at `spanFloorWidth` — the stub its message is
@@ -4134,3 +4154,592 @@ Each reddens on a planted change instead:
 One row is redundant by design. The email-less `unresolved` row of
 `TestClassifyOutgoing` goes red only when the `rEmail != ""` guard is dropped
 and `labelNamesSomeoneElse` is also replaced by a raw email comparison.
+
+## A30. cswap login and the login hard expiry (Go-side extension)
+
+A Claude Code login has a hard expiry. The credential records it as
+`claudeAiOauth.refreshTokenExpiresAt`, in epoch milliseconds, about 30 days
+after the sign-in. Refreshing the access token does not move it. After it the
+refresh token is refused (`invalid_grant`), and the account needs a new
+sign-in. cswap ignored the field. An inactive slot showed nothing until its
+first refresh after the expiry failed, and then read `relogin_required`.
+
+There were two repairs, and both were poor. `/login` in Claude Code followed by
+`cswap add` replaces the live login under every running session. The
+throwaway-`CLAUDE_CONFIG_DIR` recipe (A27) leaves a directory and, on macOS, a
+hashed Keychain item behind, and a later `claude` in that directory refreshes
+the token and invalidates cswap's copy. This section adds both halves: the
+expiry is shown and acted on, and `cswap login` signs an inactive account in
+again without touching the live login.
+
+The launch form was checked by hand on Claude Code 2.1.333:
+`claude auth login [--claudeai] [--console] [--email <email>] [--sso]` exists
+and exits when the sign-in is done. The rest of Claude Code's behaviour in a
+fresh config dir has not been measured (see Open risks).
+
+### The hard expiry
+
+**The accessor** (`oauth/credentials.go`). `RefreshTokenExpiresAt(creds)`
+returns the expiry in UTC, with `ok=false` when it is unknown. Unknown means:
+no OAuth data, the key absent, a string, bool or null, a value ≤ 0, below
+`1e12` (a seconds epoch, which Claude Code does not write), or above `1e14`
+(garbage, and the int64 conversion would overflow). An unknown expiry is never
+expired, so a credential without the field behaves exactly as before.
+`LoginExpired(creds, now)` and `LoginExpiredAt(exp, now)` hold when
+`now ≥ expiry + LoginExpirySlack` (2 minutes, for clock skew).
+`LoginExpiredAt` is the only place the slack is applied.
+`LoginCountdown` renders one floored unit: `4d`, `5h`, `12m`, `<1m`.
+
+The bytes read are the ones `BuildAccountsInfo` already holds: the live login
+for the active row and the slot's backup otherwise. No read is added.
+`AccountInfo.LoginExpiresAt()` derives the expiry from `Creds` when called,
+rather than storing it, so rows that tests and `status.go` build by hand carry
+it too. It is nil on an inactive set-aside row (`SetAside != nil &&
+!IsActive`): that backup holds another account's token (A29), so its expiry
+says nothing about this account. That one guard covers the `list` marker,
+`list --json`'s `loginExpiresAt` and `snapshotOf`, and through the snapshot the
+TUI card and dashboard notes, so every surface agrees with `NeedsLogin` and
+`login --check`. An active set-aside row's credential is the live login, so it
+keeps its expiry. `AccountSnapshot.LoginExpiresAt` is filled by `snapshotOf`.
+`list --token-status` still prints the stored credential's own login clause on
+an inactive set-aside row: it is a dump of the stored token, not a statement
+about the account.
+
+**Display.** One unexported function, `reporting.loginExpiryMarker`, holds the
+wording and the threshold for every surface. It returns `login expired <age>
+ago` once expired, in any window, and `login expires in <countdown>` while the
+expiry is at most `warnDays` days away and `warnDays > 0`.
+`AccountSnapshot.LoginExpiryMarker` delegates to it, the same way
+`SetAsideMarker` delegates to `store.SetAside.Marker`.
+
+| Surface | Change |
+|---|---|
+| `list` | The yellow marker, after the set-aside marker. |
+| `list --token-status` | `BuildTokenStatus` appends `, login expires <clock> in <countdown>` or `, login expired <clock> (<age> ago)`. The past tense has its own wording, because `formatResetAt` clamps a negative countdown to `0m`. |
+| `list --json`, `status --json` | The optional `loginExpiresAt` key, an ISO-8601 UTC string at second precision (`jsonout.LoginExpiryFields`), the same shape as `usageFetchedAt`. It is present whether or not `usage` is, and absent on an inactive set-aside row. For `status` it comes from the live login. |
+| `status` | A dim line, `Login expires in 4d — renew with /login in Claude Code, then cswap add`, because `cswap login` refuses the active account. |
+| TUI | The account card and the dashboard's remove and refresh rows (`stateNotes`). No Facade method is added. |
+| Doctor | Nothing. A `Finding` would force exit 4. |
+
+The warn window is resolved once, by `reporting.LoginWarnDays()`, from
+`CSWAP_LOGIN_WARN_DAYS`. An unset, empty, non-integer or out-of-range value
+gives 7, without clamping. `cswap login --warn-days` overrides it, validated by
+the same `ParseLoginWarnDays` (0–90). There is no settings key: one would need
+`SettingSpecs` decoupled from `AutoSwitchSettings`, because Save writes every
+key under `autoswitch`. The window affects display only.
+
+The monitor's mini rows and table rows carry no marker. `monitorRow` and
+`miniLabelCell` deliberately take no clock, and the table's pricing
+(`widestClock`) depends on that. An expired inactive slot still shows there,
+through the sentinel below.
+
+**The derived sentinel** (`reporting/collect.go` `staticUsageSentinel`). An
+inactive row whose login has expired reads `jsonout.UsageReloginRequired`. The
+check sits after the no-credentials check and before the `IsActive` block.
+
+- Its refresh token can only be refused, so a fetch would spend a refresh that
+  cannot succeed. The sentinel takes the slot out of the fetch set, forced or
+  not. Its nil headroom keeps auto-switch and the usage-aware strategies off it.
+- It is derived on every read and never persisted, so it clears as soon as a
+  new login lands in the backup.
+- The active row never gets it: its credential is the live login, which
+  Claude Code owns.
+- It yields to the slot's session profile (`sessionProfileHoldsLiveLogin`).
+  The profile must have the same identity (`sessprofile.SessionIdentityDrifted`
+  is false), an access token, and a login whose own hard expiry has not passed
+  or is unknown. Its access token must also be one `fetchAccountUsage` would
+  use: fresh, in which case the fetch reads usage through the profile, or
+  expired but owned by a live session of the slot, in which case the fetch
+  answers `token_expired` and refreshes nothing. A profile whose access token
+  has expired with no live session does not count: the fetch would fall
+  through to the dead backup, so the slot keeps the sentinel. The profile is
+  read only for rows whose backup has expired.
+- `fetchAccountUsage` re-checks the backup's hard expiry just before it falls
+  back to the backup (`TryFetchUsageForAccount`). An expired login returns the
+  `relogin_required` sentinel with no refresh and no fetch, so a profile that
+  aged out, or whose session exited, between the sentinel's read and the
+  fetch's read cannot spend a doomed refresh or record an auth-dead strike.
+  Sentinel records are not persisted (`usage.Store.Record` ignores them).
+- It adds no `usageStatus` value (decision 5).
+
+The `relogin_required` note now reads `re-login needed — login expired or
+refresh token dead; run: cswap login`, in both copies (`reporting/render.go`,
+`tui/data.go`), which must stay identical. It is 71 columns; it was 82. It names
+the bare command, because the note does not know the slot and the row may be
+the active account. The first word, `re-login`, is kept, so the TUI's reason
+floor is unchanged. The auto-switch quarantine event's recovery hint now reads
+`Run 'cswap login <n>' to recover.` A quarantined slot is a switch candidate,
+so it is never the active account.
+
+### The needs-login list
+
+`reporting.NeedsLogin(snap, now, warnDays)` (`reporting/needslogin.go`) runs
+over `Snapshot(s, map[string]bool{})`. The empty non-nil fetch set means no
+fetch and no refresh. Reasons, in the order a row lists them:
+`relogin_required`, `login_expired`, `no_credentials`, `set_aside`,
+`shared_token`, `login_expiring`. The last two expiry codes belong to login,
+not to `usageStatus`.
+
+- `login_expired` replaces `relogin_required` on the same row. The expiry is
+  why the token is dead, so the cause is not reported twice.
+- `login_expired` is read from the expiry, not from the sentinel. A slot whose
+  sentinel a fresh session profile suppressed is still listed: its backup is
+  expired, and a switch would install it.
+- A set-aside row has no expiry reason and a nil `LoginExpiresAt`. Its stored
+  credential is another account's, so the expiry says nothing about this
+  account.
+- `login_expiring` uses the marker's own rule, so a row is listed as expiring
+  exactly when `list` would say `login expires in …`.
+- API-key slots are excluded. Rows with any other reason come first, in
+  numeric slot order. Then come the `login_expiring`-only rows, soonest first,
+  ties by slot. The active row is listed, and `Loginable()` is false for it.
+
+`NeedsLoginPayload` is the `--check --json` document: `{schemaVersion: 1,
+warnDays, needsLogin: [{number, email, organizationName, organizationUuid,
+alias?, active, reasons, loginExpiresAt?}]}`. `needsLogin` is `[]` when nothing
+needs a login.
+
+### cswap login
+
+`cswap login [SLOT|EMAIL|ALIAS] [--check [--json]] [--warn-days N] [--sso]`
+is pre-dispatched (`cli/login.go`, from `cli.go`'s switch, with `run()`'s
+`stdinTTY` and `stdoutTTY`). The orchestrator is the new `internal/login`
+package. It depends on `cerr`, `lifecycle`, `oauth`, `platform`, `printer`,
+`reporting`, `session` and `store`, and only `cli` imports it.
+
+**One process, the environment untouched.** cswap never sets
+`CLAUDE_CONFIG_DIR` in its own environment. That rules out the
+signal-goroutine environment race, and the allowlist trap in
+`store/keychainlogins.go`. Each attempt runs these steps:
+
+1. `store.NewLoginDir()` creates `<backupRoot>/login-tmp/r-<digits>/{cfg,work}`,
+   all 0700, under the creation lock `<login-tmp>/.lock`. `cfg` is built once
+   with `filepath.Join` and is never `EvalSymlinks`'d. The same string is
+   `CLAUDE_CONFIG_DIR` for the child and the input to
+   `sessprofile.KeychainServiceName`. The backup root has no
+   `/var`→`/private/var` symlink and is not a shared `/tmp`.
+2. `login.Runner.Interactive` runs `claude auth login`, with `--email <target>`
+   for a named or chosen account and `--sso` when given. It never passes
+   `--console`. The environment is `session.ChildEnv(environ, cfg)`: the five
+   authentication-override variables are removed and `CLAUDE_CONFIG_DIR` is set
+   verbatim. The cwd is `<root>/work`, so a project `.claude/` cannot run hooks
+   or MCP servers under the new login. `session.Runner.Exec` cannot be reused,
+   because it replaces the process image on POSIX. `OSRunner` uses `exec.Command`
+   with inherited stdio, Start and Wait.
+3. `LoginDir.Read()` reads the directory whatever claude's exit status.
+   Identity and config text come from `cfg/.config.json` if present, else
+   `cfg/.claude.json` (the `paths.GetGlobalConfigPath` precedence), parsed by
+   the new pure `ccfile.ParseOAuthIdentity`. On macOS the credential comes from
+   the hashed Keychain item first. An absent or blank item, or an unusable
+   Keychain, falls back to `cfg/.credentials.json`; any other Keychain error is
+   a `CredentialRead` error. Nothing depends on a shadow file existing on macOS.
+   An API-key login is refused (`ErrLoginIsAPIKey`, a `Validation` error,
+   pointing at `cswap add-token`): a managed twin `Claude Code-<hash>` (checked
+   with `Exists`, which decrypts nothing), a `primaryApiKey` in the config, or a
+   credential that looks like an API key. No credential or no identity is
+   `ErrNoLogin`, with one exception: when the Keychain was unusable (a
+   timeout, a locked Keychain, an ACL dialog, a `security` exit status other
+   than 0 or 44), no `.credentials.json` exists, and the config does carry an
+   `oauthAccount` identity, the sign-in completed and its login is most likely
+   in the item cswap could not read. `Read` then returns a `CredentialRead`
+   error that names the Keychain cause and says nothing was saved. It does
+   not wrap `ErrNoLogin`, so login reports the real cause and offers no retry.
+   With no identity, the unusable Keychain still gives `ErrNoLogin`.
+   `Discard` is unchanged: the item is still deleted at teardown.
+4. The identity rules below are applied. Then
+   `lifecycle.AddAccountWith(s, AddOptions{…})` runs with a `SnapshotSource`
+   of exactly the bytes read.
+5. `LoginDir.Discard()` runs.
+
+**`AddAccountWith`** (`lifecycle/add.go`, `source.go`). `AddAccount` keeps its
+signature and delegates with the live source, so `core.Switcher.AddAccount`,
+`tui.Facade.AddAccount` and A13 are untouched. A `Source` (`Identity`,
+`Credential`, `ConfigText`) replaces the six places that read the live login.
+`LiveSource` re-reads at each call, at the same points as before, so the A29
+fingerprint binding is unchanged. `SnapshotSource` returns the same bytes
+every time, so what the user confirmed is exactly what is stored. Login passes
+these options:
+
+- `KeepRecordedActive` skips both `setActive` sites (refresh-in-place and new
+  account). The roster's active account does not move, and the live login is
+  not the login being saved.
+- `Expect{Email, OrgUUID, Slot}` is checked against the source identity before
+  the network call. Under the lock, before any write, it is checked again:
+  the identity is re-read, and with `Slot` set, `FindAccountSlot` must still
+  return that slot. A removed or moved account is refused; it does not become
+  a new account.
+- `RefuseUnauthorized` reuses the status of the one `ProfileDetailed` call the
+  owner check already makes. A 401 on an unexpired access token means the login
+  was revoked before it could be saved, so the add is refused before the lock.
+  Every other outcome fails open. There is no refresh probe (decision 7).
+
+`migrateOrgFields` still reads the real live login, so nothing is backfilled
+from the throwaway login. Refresh-in-place, `rejectTokenHeldElsewhere`,
+set-aside lifting and `clearDeadToken` are inherited unchanged, except that
+refresh-in-place now refuses an API-key record (`kind: api_key`) for every
+source, live or snapshot (§6 deviation 15). Refusals for a
+snapshot source say "the new login" and point at `cswap login`; the live
+source's text is byte-identical to before. `AddAccountWith` returns only an
+error, so it cannot tell a cancelled overwrite question from success. Login
+therefore re-reads the roster afterwards and checks that the identity is in the
+intended slot.
+
+**Identity rules** (`login.decide`). They are checked after the sign-in is read
+and before any write:
+
+- **The live account** (`store.GetCurrentAccount`, re-read at each check) is
+  refused on every path, including the menu's `n` and the mismatch's `a`. A
+  named live target is refused before claude starts. If a second lineage were
+  saved into the live account's slot, the next switch away would classify the
+  live login as `own-rotated` (`switching/classify.go`) and write it over the
+  fresh backup (decision 4).
+- **An identity held by more than one slot** is refused.
+- **A different account than the target.** The user picks r (retry in a fresh
+  profile), a (save the login under its own account, or as a new one), or q.
+  Nothing is written before the answer. The q line reads `q) discard this
+  login`, not "and quit": from the menu, q ends only that round. The r hint
+  depends on the mismatch. A different email gets `r) retry as <email> (sign
+  out of <other> in the browser first)`. The same email in another
+  organization gets `r) retry as <email [Org]> (choose that organization when
+  signing in)`, because signing out would sign the same user back in.
+- **A numeric empty slot whose sign-in is managed in slot M.** The user picks
+  between refreshing M in place and quitting (`q) discard this login and
+  quit`, which is right there because only a named run reaches this prompt);
+  the message points at `cswap move`. The silent migration in `add.go` is
+  never triggered.
+- **The same email in a different organization** is a different account from
+  the target, and the prompt never words it as a refresh of the target. It is
+  offered as a new account, or as a refresh of its own slot when that identity
+  is already managed.
+- **An identity held by an API-key account** is never offered as a refresh:
+  `refreshInPlace` would refuse it (§6 deviation 15). On the menu's `n` and on
+  a numeric empty slot the sign-in is refused (`apiKeyHeldRefusal`) before
+  any refresh question. On a named-account mismatch the a option is withheld,
+  a dim note says why, and the prompt is `Choose r or q: `.
+- **A numeric empty slot target** is added with `Slot=&N` and
+  `AssumeYes=false`, so add's "was free, now holds X" abort still protects it.
+  The menu's `n` passes `Slot=nil`, even though it showed the next number.
+  Passing `&K` would reopen the silent same-identity migration if the identity
+  were registered meanwhile.
+
+**Locks.** No lock is held while claude runs. `AddAccountWith` takes the roster
+lock itself and is never called inside `WithRosterLocked`. `NewLoginDir` and
+`SweepLoginDirs` take only `<login-tmp>/.lock` and non-blocking owner
+try-locks, and are called outside the roster lock. All Keychain calls are made
+outside it. Locks are never nested.
+
+**Liveness and the sweep** (`store/logindir.go`, `logindir_unix.go`). Each
+round holds an flock on `<root>/owner.lock` for its lifetime. The descriptor is
+close-on-exec, so claude cannot keep a dead round alive. The lock file is
+created and locked under a temporary name and then renamed into place, so a
+probe never takes a lock before its owner does. Probes are real try-locks that
+open the existing file read-only, never follow a symlink, and never create,
+truncate or `MkdirAll`. `filelock.Acquire` does all three, so it cannot be the
+probe. Windows gets stubs on which every probe reads "unknown", which counts as
+live.
+
+`SweepLoginDirs` runs at the start of every interactive `cswap login`. It
+considers only real, non-symlink directories directly under `login-tmp` whose
+names match `^r-[0-9]+$`. Under the creation lock it claims each one whose
+`owner.lock` it can try-lock, or that has none: such a directory crashed before
+its lock existed. Outside the lock it deletes the hashed item and the twin if
+present, with the service recomputed from the path and never from the
+directory's contents, and then the directory. Leftovers are discarded and never
+offered for adding (decision 9). `excludedLoginServices` gains the service of
+every login directory not provably dead. A concurrent `doctor --keychain
+--prune-keychain` therefore cannot remove an in-flight login, and a dead
+leftover stays visible as an orphan.
+
+**Cleanup on every exit path.** `LoginDir.Discard` runs once (`sync.Once`). It
+touches no environment and does no logging, so the signal goroutine may call
+it. It is deferred, registered with `lifecycle.RegisterCleanup`, and handed to
+the SIGHUP/SIGTERM handler. Its Keychain steps run on macOS only:
+
+- After `MarkAdded(snap)`, the hashed OAuth item is deleted only if it still
+  holds the exact bytes `Read` saw. Otherwise it is left, with a warning, for
+  `doctor --keychain` to show (`ErrKeychainLoginChanged`).
+- Without `MarkAdded` (retry, quit, refusal, signal, sweep), the item is
+  deleted if present. This is safe because the service derives only from a
+  directory this code created.
+- The managed twin is deleted only if present. The allowlist regex in
+  `store/keychainlogins.go` refuses it, so `logindir.go` uses its own
+  accessors.
+- Then `cfg`, `work` and the root are removed, even if a Keychain step failed,
+  and the owner lock is released last. Claude Code's `<cfg>.lock` lands inside
+  the root, so one `RemoveAll` covers it.
+
+| Path | Handling |
+|---|---|
+| Normal return, error or panic | The deferred `Discard`. |
+| Ctrl-C while claude runs | Swallowed (below). |
+| Ctrl-C at a cswap prompt | The existing path: `RunCleanups` (which includes `Discard`), the note, exit 130. |
+| SIGHUP / SIGTERM | The login-scoped plan (below). |
+| SIGKILL or crash | The next interactive `cswap login` sweeps. |
+
+**Signals** (`cli/sigint.go`, `login/runner.go`). `installSigint` used a
+one-shot `<-ch` followed by `os.Exit(130)`. It is now `sigintLoop`, which
+handles every SIGINT in turn. One that arrives while `sigintSuspended` is set
+is swallowed. The first one that arrives otherwise cancels and exits 130.
+`suspendSigint()` sets the flag and returns a `resume` that restores the prior
+state (LIFO, idempotent). Login brackets each `Interactive` call with it, passed
+in as `Options.SuspendSigint`, because `login` cannot import `cli`. claude is
+in cswap's foreground process group, so it receives the same Ctrl-C and decides
+what it means. `signal.Ignore` is never used: SIG_IGN survives exec, and the
+child would inherit a SIGINT it could never receive, while a caught signal is
+reset to the default in the child.
+
+SIGHUP and SIGTERM are caught by `login.WatchTermination` for the lifetime of
+each attempt; `stop` unregisters the handler. `PlanTermination(sig,
+childRunning)` is pure. With a child the plan is silence, forward SIGTERM, wait
+up to `TermGrace` (3s), kill, discard, exit 128+signal. Without one it is
+silence, discard, exit. After a kill, `Execute` waits up to `KillGrace` (1s)
+for the child to be reaped before it discards, so a dying child does not write
+into a directory being removed. `Runner` gained `Child()`, which the design's
+two-method seam lacked, and `Terminate()`, which the handler calls instead: it
+latches the runner shut and reads the child in one step, under the runner's
+mutex. Once latched, `Interactive` returns `ErrRunnerTerminated` before
+`cmd.Start` (`FakeRunner` has the same latch and records no call), so a
+signal that arrives before claude starts means claude is never started and
+no child is orphaned outside the plan.
+The Discard hook also runs `lifecycle.RunCleanups` to restore terminal echo.
+Because silence is the plan's first step and precedes the forwarded SIGTERM,
+the orchestrator checks for it when claude returns and ends the attempt there:
+a login completed just before the signal is neither read nor saved. A
+claude that is killed may leave the terminal in raw mode, and cswap does not
+restore it.
+
+**CLI surface.** The interactive form needs a TTY on both stdin and stdout. It
+is refused with exit 2 before the switcher is built and before anything reads
+stdin, so the shared prompt reader never swallows piped bytes. The TTY check
+comes before the Windows check. Windows is refused with `cerr.Session`, and WSL
+counts as Linux (decision 6). `--check` is read-only and works everywhere. It
+rejects an account argument and `--sso`, and `--json` requires it.
+`login.Check` returns `([]NeedsLoginRow, error)` and calls `SequenceMigrated`
+first: the snapshot reads a corrupt or unreadable `sequence.json` as no
+accounts, which would print `No account needs a login.` and exit 0. The
+error is rendered through `renderDomainError` (exit 1, the JSON error
+envelope under `--json`); an absent file is still `(nil, nil)`. The menu
+calls `SequenceMigrated` before every listing and refuses the same state.
+Exit codes:
+0 ok; 1 a domain error (for `--check`, including an unreadable roster), a
+named target not added, or a menu with a failed round;
+2 usage or no TTY; 4 when `--check` lists anything (decision 2, shared with
+doctor's "findings remain"); 129 or 143 on SIGHUP or SIGTERM; 130 on SIGINT at
+a prompt.
+
+### Decisions
+
+1. Launch `claude auth login`, not the REPL, with no REPL fallback. The user
+   never sees a REPL, so the `/exit` and `/logout` hazards of A27's recipe do
+   not arise. The "No login found" message says the sign-in did not complete,
+   and adds `(claude exited N)` when that is non-zero.
+2. `--check` exits 4 when any account needs a login.
+3. Warn window: `--warn-days` > `CSWAP_LOGIN_WARN_DAYS` > 7, range 0–90. No
+   settings key.
+4. The active account is refused, with guidance: `/login` in Claude Code, then
+   `cswap add`, or switch away first.
+5. No new `usageStatus` value: `relogin_required` plus the optional
+   `loginExpiresAt` key.
+6. Windows is refused.
+7. No refresh probe for revocation. It would spend a generation, and a lost
+   response could leave a spent token. The profile 401 and the missing-login
+   check stand in for it, and `invalid_grant` → `TokenDead` remains the
+   backstop.
+8. A manual `switch` onto an expired-login slot is unchanged, as it is for a
+   `TokenDead` slot.
+9. The sweep discards leftovers.
+10. Defence in depth in `autoswitch` (a `login-expired` freshen status that
+    quarantines an expired target) is deferred and not built. The sentinel
+    already keeps expired slots out of the candidate list. If it is built, the
+    new status needs an explicit case in `autoswitch/tick.go`'s status switch,
+    because the default branch performs the switch.
+
+### Open risks
+
+- **Claude Code's behaviour in a fresh config dir is unmeasured.** Unknown:
+  whether a config-dir login on macOS also writes `.credentials.json`; the
+  Keychain account name it uses compared with `keychain.AccountName()`; whether
+  a helper process outlives `auth login` and rewrites the item; and whether
+  `/usr/bin/security` prompts when reading an item claude just created. The
+  code reads the Keychain item first and the file second, and depends on
+  neither existing.
+- **Clock skew.** A fast clock sentinels a live slot early. That is
+  recoverable, but auto-switch skips the slot meanwhile. The 2-minute slack is
+  a guess.
+- **Legacy records** whose org was backfilled as `""` from a backup config hit
+  the "same email, different organization" prompt, and "add as new" then
+  creates a duplicate the user must remove.
+- **Linux leak window.** After SIGKILL the plaintext refresh token stays in a
+  0700 directory under the backup root until the next interactive
+  `cswap login`.
+- **A sweep racing a mismatched after-add Discard.** If the after-add
+  compare-and-act leaves the item on purpose, a sweep running in the
+  microseconds before `rmdir(root)` sees no `owner.lock` and deletes the item.
+  The only loss is an orphan that `doctor` would have shown.
+- **Expiry and refresh.** `status` reads the live credential before
+  `CollectUsageEntries`, so a refresh during that pass does not change the
+  displayed expiry. That is right only while refreshing never moves
+  `refreshTokenExpiresAt`. That is assumed, not measured.
+- **Background refresh write-backs are not compare-and-set** (follow-up). The
+  reporting fetch (`reporting/fetch.go`'s persist callback) and auto-switch's
+  freshen (`autoswitch/freshen.go`) write a refreshed credential back with
+  `PersistBackupCredentials`, which does not check that the slot still holds
+  the lineage the refresh started from. A refresh of a slot's old lineage in
+  flight while `cswap login` saves a new login into that slot can therefore
+  overwrite the new login. The window is one refresh round trip, so it is
+  rare, but the loss is silent: the slot is back on the old login and its old
+  hard expiry, and the new login's item is already discarded. Not fixed here.
+
+Reverting each piece reddens a named test:
+
+- the accessor's known/unknown rule: `TestRefreshTokenExpiresAt`. Its bound
+  rows pin both ends as inclusive: exactly `1e12` and exactly `1e14` are known
+  (each with its expected time), `999999999999` and `100000000000001` are
+  unknown. Raising or lowering either bound, or making either comparison
+  strict, should redden one of those four rows. The slack: `TestLoginExpired`, and the
+  boundary rows of `TestStaticSentinel_ExpiredLoginRule`. The countdown:
+  `TestLoginCountdown`;
+- the token-status clause in both tenses: `TestBuildTokenStatusLoginSuffix`
+  and `TestRenderAccounts_TokenStatusLoginClause`;
+- the `loginExpiresAt` key, present only when known: `TestAccountRowLoginExpiresAt`;
+  in `list --json`, from the live login on the active row:
+  `TestBuildListPayload_LoginExpiresAt`; in `status --json`:
+  `TestStatusPayload_LoginExpiresAt`; in the snapshot: `TestSnapshot_LoginExpiresAt`;
+- the warn window: `TestLoginWarnDays` and `TestParseLoginWarnDays`; the
+  marker's wording and edges: `TestLoginExpiryMarker`; on the human list:
+  `TestRenderAccounts_LoginExpiryMarker`; on `status`:
+  `TestRenderStatus_LoginExpiryLine`; on the TUI card:
+  `TestAccountCardLoginExpiryMarker`; in the dashboard rows:
+  `TestStateNotesLoginExpiry`;
+- the derived sentinel's `!info.IsActive` guard:
+  `TestStaticSentinel_ExpiredLoginRule` and `TestCollect_ExpiredLoginSentinel`,
+  which also pins that the slot is never fetched, even by name;
+- the session-profile exception: the fresh, unknown-expiry and no-identity
+  cases of `TestCollect_ExpiredLoginSessionProfileException`; its drift check:
+  that test's drifted case. Every case there also asserts zero refreshes,
+  against a backup whose access token has expired. The live-session half
+  (`|| len(s.LiveSessionPidsFor(…)) > 0`): that test's "expired access
+  token, live session" case, which expects `token_expired`; the expired
+  access token with no session counting as no exception:
+  `TestStaticSentinel_ExpiredAccessProfileNoSession`. That test's "expired
+  access token, no live session" case does not isolate the collect.go guard,
+  because the fetch re-check below also catches it;
+- the fetch's re-check of the backup's expiry before it falls back to the
+  backup: `TestFetchAccountUsage_ExpiredBackupLoginNeverRefreshes` (zero
+  refreshes, zero fetches, the `relogin_required` sentinel);
+- no expiry on an inactive set-aside row (`LoginExpiresAt`'s set-aside guard),
+  on the accessor, the human list, `list --json` and the snapshot:
+  `TestSetAside_NoLoginExpiry`, whose active-row assertion also pins
+  `&& !i.IsActive`;
+- the relogin note, in either copy: `TestUsageEntryLines_SentinelNote` and
+  `TestSentinelLabel`; the quarantine hint:
+  `TestQuarantineEventHumanNamesCswapLogin`;
+- the needs-login order by numeric slot, and `login_expired` replacing
+  `relogin_required`: `TestNeedsLogin_ReasonsAndOrder` and
+  `TestNeedsLogin_FromStoreSnapshot`; `warnDays` 0:
+  `TestNeedsLogin_WarnDaysZero`; the document: `TestNeedsLoginPayload` and
+  `TestNeedsLogin_Empty`;
+- `KeepRecordedActive` at each `setActive` site: one row each of
+  `TestAddWithKeepRecordedActive`; the source at the refresh-in-place sites:
+  `TestAddWithSnapshotRefreshesItsSlotInPlace`, and at the new-account sites:
+  `TestAddWithSnapshotAddsANewAccount`; the nil source as the live login:
+  `TestAddWithNilSourceIsTheLiveLogin`;
+- the pre-lock `Expect` check: the zero-profile-call assertion of
+  `TestAddWithExpectMismatchWritesNothing`; the in-lock identity re-read and the
+  slot check: the matching subtests of `TestAddWithExpectRecheckedUnderTheLock`;
+  `RefuseUnauthorized`: the first row of `TestAddWithRefuseUnauthorized`; the
+  empty-slot newcomer abort: `TestAddWithSnapshotEmptySlotNewcomerAborts`;
+- the refusal wording: `TestAddLiveRefusalWordingUnchanged` for `cswap add`,
+  `TestAddWithSnapshotRefusalsNameTheNewLogin` for the new login;
+- the login dir: its layout and modes, `TestNewLoginDirLayout`; the probe that
+  never creates a lock, the no-lock case of `TestLoginDirOwnerLockLiveness`;
+  `.config.json` precedence, `TestLoginDirReadConfigPrecedence`; the Keychain
+  first, `TestLoginDirReadKeychainFirst`; no Keychain call off macOS,
+  `TestLoginDirReadOffMacOSNoKeychain` and `TestLoginDirDiscardOffMacOSNoKeychain`;
+  the API-key refusal, `TestLoginDirReadRefusesAPIKey`; no login,
+  `TestLoginDirReadNoLogin`; an unusable Keychain with no file and an
+  identity present reported as a `CredentialRead` error, not `ErrNoLogin`,
+  the "identity present" subtest of `TestLoginDirReadUnusableKeychainNoFile`,
+  and its `ok &&` condition, that test's "no identity" subtest; the parser,
+  `TestParseOAuthIdentity`;
+- refresh-in-place refusing an API-key record (§6 deviation 15), for
+  `cswap add` and the login snapshot: the subtests of
+  `TestAddRefusesToRefreshAnAPIKeyAccount`;
+- `Discard`: the after-add compare, the rotated case of
+  `TestLoginDirDiscardAfterAddCompareAndDelete`; delete-if-present,
+  `TestLoginDirDiscardDeletesIfPresent`; the twin's `Exists` guard,
+  `TestLoginDirDiscardManagedTwinOnlyIfPresent`; `sync.Once`,
+  `TestLoginDirDiscardOnceConcurrent`;
+- the sweep's symlink and name filters: `TestSweepLoginDirs`; not creating
+  `login-tmp`: `TestSweepLoginDirsNoParent`; the live-dir exclusion:
+  `TestKeychainLoginsExcludeLiveLoginDir`;
+- the SIGINT loop's suspension check: `TestSigintLoopSwallowsWhileSuspended`;
+  resume: `TestSigintLoopCancelsAfterResume` and
+  `TestSuspendSigintSetsAndRestores`;
+- `ChildEnv`: `TestChildEnvScrubsAllFiveOverrides`,
+  `TestChildEnvSetsConfigDirOnceVerbatim` and `TestChildEnvLeavesInputUntouched`;
+- the termination plan: `TestPlanTerminationWithChild` and
+  `TestPlanTerminationWithoutChild`; its execution: `TestExecuteChildExitsWithinGrace`
+  and `TestExecuteKillsAfterGrace`; forwarding to the running child:
+  `TestHandleTerminationForwardsToRunningChild`; the handler latching the
+  runner through `Terminate` rather than `Child`:
+  `TestHandleTerminationLatchesTheRunner`; `OSRunner.Interactive` refusing to
+  start after the latch: `TestOSRunnerRefusesToStartAfterTerminate`;
+- in the orchestrator, `KeepRecordedActive`, `--email`, `ChildEnv` and the
+  `work` cwd: `TestRunNamedAccountRefreshesInPlace`; `--sso`:
+  `TestRunPassesSSOThrough`; `Expect.Slot`: `TestRunTargetRemovedWhileSigningIn`;
+  `RefuseUnauthorized`: `TestRunRefusesARevokedLogin`; the live-account check
+  in preflight and after capture: the subtests of `TestRunRefusesTheLiveAccount`;
+  the duplicate checks: `TestRunRefusesADuplicatedIdentity`; the deferred
+  `Discard`: `TestRunCleansUpOnEveryPath`; `MarkAdded`:
+  `TestRunAfterAddDeletesOnlyTheItemItRead`; the SIGINT bracket:
+  `TestRunSuspendsSigintOnlyWhileClaudeRuns` and
+  `TestLoginRunsClaudeWithSigintSuspended`; the stop after a SIGHUP/SIGTERM
+  (nothing read, asked or written once the handler has silenced the run):
+  `TestRunStopsAfterATerminationSignal`; the sweep:
+  `TestRunSweepsLeftoversAtStart`; the TTY gate:
+  `TestLoginRefusesWithoutTerminal`; `CheckExitCode`:
+  `TestWriteCheckAndExitCode` and `TestLoginCheckExitStatusAndJSON`;
+  the `--warn-days` precedence: `TestLoginCheckWarnDaysPrecedence`;
+- the corrupt-roster refusal: in `login.Check`, `TestCheckRefusesACorruptRoster`;
+  in `runLoginCheck`, human and `--json`, `TestLoginCheckRefusesACorruptRoster`;
+  in the menu, `TestRunMenuRefusesACorruptRoster`;
+- the mismatch prompt: the same-email retry hint,
+  `TestRunSameEmailOtherOrgRetryHintNamesTheOrganization`; the q label without
+  "and quit", `TestRunMenuMismatchQuitLabelDoesNotPromiseQuit` and
+  `TestRunMismatchRetryUsesAFreshProfile`; an API-key-held identity never
+  offered as a refresh, the "menu n", "numeric empty slot" and "mismatch"
+  subtests of `TestRunNeverOffersARefreshOfAnAPIKeyAccount`.
+
+These pins have no guarded line to revert. Each reddens on a planted change
+instead:
+
+- a `signal.Ignore` call anywhere in `cli` or `login`: `TestSigintNeverIgnored`
+  and `TestLoginNeverIgnoresSignals`, which scan the packages' ASTs;
+- a non-zero claude exit treated as a failure:
+  `TestRunNonZeroClaudeExitStillAdds`;
+- one `LoginDir` reused across a retry: `TestRunMismatchRetryUsesAFreshProfile`;
+- the test harness's "nothing was written" check missing Keychain writes:
+  `TestStoreBytesSeesKeychainWrites`, which reddens if `storeBytes` stops
+  folding in `keychain.Fake.Snapshot()`.
+
+Three checks are redundant by design. Removing one alone leaves its test
+green; each reddens only together with the backstop named:
+
+- the sweep's explicit `fs.ModeSymlink` arm in `loginDirRoots`: `DirEntry.IsDir`
+  reports a symlink's own type, so `!e.IsDir()` already skips it. What
+  `TestSweepLoginDirs` pins is that no symlink is followed: replacing the
+  check with a symlink-following `os.Stat` reddens it;
+- the derived sentinel's skip in the collector, and the session-profile
+  exception's drift check: `fetchAccountUsage` re-checks the backup's hard
+  expiry before falling back to it, so either guard removed alone still reads
+  `relogin_required` with no fetch. With that re-check also removed,
+  `TestCollect_ExpiredLoginSentinel` and the drifted case of
+  `TestCollect_ExpiredLoginSessionProfileException` redden.
+
+Measured on 2026-12-07, at the tree committed with this section: 175
+mutation probes, one edit each (two for the backstop pairs) applied in
+isolated copies, every test named in this section reddened by at least one,
+and none of the probes not listed above as redundant stayed green. A plant
+writing a slot backup before a refused round's return stayed green on macOS
+before `storeBytes` folded in the fake Keychain and reddens after.

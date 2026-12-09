@@ -1,10 +1,18 @@
-// add.go — AddAccount: snapshot the live Claude login into a managed slot,
-// with refresh-in-place, --slot displacement, same-identity slot migration, and
-// alias carry-forward.
+// add.go — AddAccount / AddAccountWith: snapshot a Claude login into a managed
+// slot, with refresh-in-place, --slot displacement, same-identity slot
+// migration, and alias carry-forward.
 //
 // Implements spec 01§5 (add_account): the refresh-in-place fast path (§5.1),
 // the new/slotted add with displace/migrate decisions collected before any
 // destructive op (§5.2), and the alias carry-forward rules (§13 "alias travels").
+//
+// Where the login comes from is a Source (source.go, DESIGN A30). AddAccount is
+// `cswap add`: the live source, which reads ~/.claude.json and Claude Code's
+// active credential at exactly the points the add always read them. `cswap
+// login` passes a snapshot of a throwaway login instead, together with the
+// options only it needs: KeepRecordedActive (the snapshot is not the live
+// login, so the recorded active slot must not move onto it), Expect (the
+// account the user chose, re-checked under the lock) and RefuseUnauthorized.
 //
 // The roster is read exactly ONCE, INSIDE the store FileLock, through
 // store.WithRosterLocked: an ABSENT sequence.json yields an empty roster (fresh
@@ -24,10 +32,10 @@
 // lock: unchanged proceeds, vanished de-escalates to no displacement, and a
 // different occupant aborts with nothing changed.
 //
-// The one network call — the profile check of whose token the live login
-// carries (ownercheck.go, DESIGN A29) — is made before the confirmation and the
-// lock for the same reason, and its verdict is applied under the lock against
-// the credential re-read there, before the first write.
+// The one network call — the profile check of whose token the source carries
+// (ownercheck.go, DESIGN A29) — is made before the confirmation and the lock
+// for the same reason, and its verdict is applied under the lock against the
+// credential re-read there, before the first write.
 package lifecycle
 
 import (
@@ -37,9 +45,59 @@ import (
 	"strconv"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/cerr"
+	"git.dpemmons.com/dpemmons/cswap/internal/ownership"
 	"git.dpemmons.com/dpemmons/cswap/internal/printer"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
 )
+
+// AddOptions are AddAccountWith's inputs (DESIGN A30). The zero value of every
+// field after Alias is `cswap add`'s behaviour.
+type AddOptions struct {
+	// Slot nil auto-assigns the next number (or refreshes the identity's
+	// existing slot in place); a set slot may displace a different occupant
+	// (after confirmation, unless AssumeYes) or migrate the same identity from
+	// another slot.
+	Slot *int
+	// AssumeYes skips the "Overwrite slot N?" confirmation and displaces
+	// whoever holds Slot when the lock is taken.
+	AssumeYes bool
+	// Alias nil preserves any existing alias; a set alias replaces it.
+	Alias *string
+	// Source supplies the login being added. nil is the live login (LiveSource).
+	Source Source
+	// KeepRecordedActive leaves the roster's activeAccountNumber where it is.
+	// A login that is not the live one must not become the recorded active
+	// slot: the next switch-away would classify the live lineage against the
+	// wrong slot and write it over the fresh backup (DESIGN A30).
+	KeepRecordedActive bool
+	// Expect, when set, is the account the caller confirmed this add against.
+	// The source must carry exactly that identity — refused before the network
+	// call and the confirmation, and re-checked under the lock before the first
+	// write — so a sign-in as the wrong account saves nothing.
+	Expect *ExpectedAccount
+	// RefuseUnauthorized refuses a credential whose unexpired access token the
+	// profile endpoint answers 401 for (a login revoked before it was saved).
+	// Best-effort: every other profile outcome, an expired access token and a
+	// store with no OAuth client all proceed (DESIGN A30).
+	RefuseUnauthorized bool
+}
+
+// ExpectedAccount is the account an add was confirmed against: its composite
+// identity, and optionally the managed slot that must still hold it.
+type ExpectedAccount struct {
+	Email   string
+	OrgUUID string
+	// Slot, when non-empty, must be the slot holding (Email, OrgUUID) in the
+	// roster read under the lock — the refresh the caller offered. A record
+	// that was removed or moved meanwhile refuses rather than turning the
+	// refresh into a new account or a refresh of a different slot number.
+	Slot string
+}
+
+// beforeAddLock is a test seam: when set, it runs after the confirmation and
+// immediately before the roster lock is taken — the window in which a rival
+// cswap can still commit. Production leaves it nil.
+var beforeAddLock func()
 
 // AddAccount adds the current live Claude account to the managed set (spec
 // 01§5). slot nil auto-assigns the next number; a set slot may displace a
@@ -47,6 +105,21 @@ import (
 // identity from another slot. alias nil preserves any existing alias; a set
 // alias replaces it.
 func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error {
+	return AddAccountWith(s, AddOptions{Slot: slot, AssumeYes: assumeYes, Alias: alias})
+}
+
+// AddAccountWith is AddAccount over an explicit Source and the login-only
+// options (DESIGN A30). It takes the roster lock itself, so it must never be
+// called inside store.WithRosterLocked (the lock is non-reentrant and nesting
+// it hangs), and it may prompt, so it must not be called with any lock held.
+func AddAccountWith(s *store.Store, opts AddOptions) error {
+	slot, assumeYes, alias := opts.Slot, opts.AssumeYes, opts.Alias
+	src := opts.Source
+	if src == nil {
+		src = LiveSource(s)
+	}
+	w := wordingFor(src)
+
 	if err := s.SetupDirectories(); err != nil {
 		return err
 	}
@@ -60,9 +133,15 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		normAlias = na
 	}
 
-	email, orgUUID, ok := s.GetCurrentAccount()
+	email, orgUUID, ok := src.Identity()
 	if !ok {
-		return cerr.Config("No active Claude account found. Please log in first.")
+		return cerr.Config("%s", w.noIdentity)
+	}
+
+	// The wrong account is refused before anything else is spent on it: no
+	// profile call, no question, no lock.
+	if err := opts.Expect.reject(email, orgUUID, w); err != nil {
+		return err
 	}
 
 	// The slot number is a pure argument check, so it is settled before anything
@@ -72,10 +151,15 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		return cerr.Config("Slot number must be >= 1")
 	}
 
-	// Whose token is live is asked of the server here, before any lock: a
-	// network round trip must not hold one. The verdict is applied under the
-	// lock, against the credential re-read there (ownercheck.go, DESIGN A29).
-	owner := profileLiveOwner(s)
+	// Whose token the source carries is asked of the server here, before any
+	// lock: a network round trip must not hold one. The verdict is applied under
+	// the lock, against the credential re-read there (ownercheck.go, DESIGN A29).
+	owner := profileSourceOwner(s, src)
+	if opts.RefuseUnauthorized {
+		if err := owner.rejectUnauthorized(email, w); err != nil {
+			return err
+		}
+	}
 
 	// The confirmation, and only the confirmation, happens here — outside the
 	// lock the commit below holds.
@@ -84,11 +168,22 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		return err
 	}
 
+	if beforeAddLock != nil {
+		beforeAddLock()
+	}
+
+	ad := adder{s: s, src: src, w: w, keepActive: opts.KeepRecordedActive, owner: owner}
 	return s.WithRosterLocked(func(data *store.SequenceData) error {
+		// The confirmed account is re-checked against the roster this call
+		// commits, before any branch is chosen or anything is written.
+		if err := opts.Expect.recheck(s, data, src, w); err != nil {
+			return err
+		}
+
 		// Refresh-in-place: no slot given and the identity is already managed.
 		if slot == nil {
 			if existing := s.FindAccountSlot(data, email, orgUUID); existing != "" {
-				return addRefreshInPlace(s, data, existing, email, orgUUID, alias, normAlias, owner)
+				return ad.refreshInPlace(data, existing, email, orgUUID, alias, normAlias)
 			}
 		}
 
@@ -149,21 +244,21 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		}
 
 		// Read the new account material BEFORE any destructive operation.
-		creds, err := readActiveCredential(s)
+		creds, err := src.Credential()
 		if err != nil {
 			return err
 		}
-		if err := rejectLiveAPIKeyCapture(creds); err != nil {
+		if err := rejectLiveAPIKeyCapture(creds, w); err != nil {
 			return err
 		}
 		skipSlot := ""
 		if displaceSlot != nil {
 			skipSlot = displaceSlot.num
 		}
-		if err := rejectTokenHeldElsewhere(s, data, creds, email, orgUUID, skipSlot); err != nil {
+		if err := rejectTokenHeldElsewhere(s, data, creds, email, orgUUID, skipSlot, w); err != nil {
 			return err
 		}
-		configText, err := readLiveConfigText()
+		configText, err := src.ConfigText()
 		if err != nil {
 			return err
 		}
@@ -171,7 +266,7 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		// The token the server says is someone else's is refused here, after
 		// every read and before the first write: a displaced or migrated slot is
 		// still intact when this returns.
-		if err := owner.reject(creds, email, configText); err != nil {
+		if err := ad.owner.reject(creds, email, configText, w); err != nil {
 			return err
 		}
 		// A set-aside record — the slot itself, whether this identity's or a
@@ -179,7 +274,7 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		// re-landing the credential its verdict was reached on (setaside.go).
 		// A displaced record goes with its verdict, so its check also lets the
 		// verdict's own owner take the slot with their token.
-		verified := owner.verifies(creds, email, configText)
+		verified := ad.owner.verifies(creds, email, configText)
 		if rec, present := recordAt(data, accountNum); present {
 			check := rejectSetAsideRelanding(rec, accountNum, creds, verified)
 			if displaceSlot != nil {
@@ -261,7 +356,7 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 			data.Sequence = append(data.Sequence, slotInt)
 			sort.Ints(data.Sequence)
 		}
-		setActive(data, slotInt)
+		ad.markActive(data, slotInt)
 		data.LastUpdated = timestamp(s)
 		if err := s.WriteSequence(data); err != nil {
 			return err
@@ -281,6 +376,72 @@ func AddAccount(s *store.Store, slot *int, assumeYes bool, alias *string) error 
 		emitLine(printer.Accent("Added") + " Account " + accountNum + ": " + email + " " + printer.Muted("["+tag+"]"))
 		return nil
 	})
+}
+
+// adder is the per-call state the locked add body and its refresh-in-place
+// branch share: where the login comes from, how refusals name it, whether the
+// recorded active slot may move, and the pre-lock owner verdict.
+type adder struct {
+	s          *store.Store
+	src        Source
+	w          addWording
+	keepActive bool
+	owner      liveOwner
+}
+
+// markActive records slot n as the active account unless the add was told to
+// keep the recorded one (AddOptions.KeepRecordedActive, DESIGN A30).
+func (ad adder) markActive(data *store.SequenceData, n int) {
+	if ad.keepActive {
+		return
+	}
+	setActive(data, n)
+}
+
+// reject refuses, before any network call or question, a source whose identity
+// is not the expected account. A nil expectation accepts every identity.
+func (e *ExpectedAccount) reject(email, orgUUID string, w addWording) error {
+	if e == nil || (email == e.Email && orgUUID == e.OrgUUID) {
+		return nil
+	}
+	return cerr.Validation("%s is %s, not %s. Nothing was saved.",
+		capitalize(w.subject),
+		describeIdentity(ownership.Identity{Email: email, Org: orgUUID}),
+		describeIdentity(ownership.Identity{Email: e.Email, Org: e.OrgUUID}))
+}
+
+// recheck is the expectation applied under the roster lock, before the first
+// write (DESIGN A30): the source's identity is read again (the live source
+// re-reads ~/.claude.json, which may have changed while the profile call and
+// the confirmation ran) and must still be the expected account, and when the
+// expectation names a slot, that slot must still hold it in the locked roster.
+func (e *ExpectedAccount) recheck(s *store.Store, data *store.SequenceData, src Source, w addWording) error {
+	if e == nil {
+		return nil
+	}
+	nowEmail, nowOrg, ok := src.Identity()
+	if !ok {
+		return cerr.Config("%s", w.noIdentity)
+	}
+	// The identity the add proceeds under already passed the pre-lock check, so
+	// a re-read that still matches the expectation is that same identity.
+	if err := e.reject(nowEmail, nowOrg, w); err != nil {
+		return err
+	}
+	if e.Slot == "" {
+		return nil
+	}
+	who := describeIdentity(ownership.Identity{Email: e.Email, Org: e.OrgUUID})
+	switch held := s.FindAccountSlot(data, e.Email, e.OrgUUID); held {
+	case e.Slot:
+		return nil
+	case "":
+		return cerr.Config("Account %s no longer holds %s: it was removed while the login ran. Nothing was saved.",
+			e.Slot, who)
+	default:
+		return cerr.Config("%s moved from Account %s to Account %s while the login ran. Nothing was saved; re-run to refresh Account %s.",
+			who, e.Slot, held, held)
+	}
 }
 
 // confirmDisplacement asks "Overwrite slot N?" when --slot names a slot a
@@ -387,12 +548,23 @@ func emitSlotOccupied(occ *displaceInfo) {
 	emitLine(occ.email + " " + printer.Muted("["+displayTag(occ.orgName)+"]"))
 }
 
-// addRefreshInPlace is spec 01§5.1: the identity is already managed and no slot
-// was given, so refresh its stored credential/config in place.
-// owner is the pre-lock profile verdict, checked against the credential read
+// refreshInPlace is spec 01§5.1: the identity is already managed and no slot
+// was given, so refresh its stored credential/config in place from the source.
+// ad.owner is the pre-lock profile verdict, checked against the credential read
 // here before anything is written.
-func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, email, orgUUID string, alias *string, normAlias string, owner liveOwner) error {
+func (ad adder) refreshInPlace(data *store.SequenceData, accountNum, email, orgUUID string, alias *string, normAlias string) error {
+	s := ad.s
 	rec, _ := recordAt(data, accountNum)
+	// An OAuth login never refreshes an API-key account: its key would be
+	// overwritten by an OAuth credential while the record kept kind api_key.
+	// add-token's rejectCrossKindCollision is the counterpart for the reverse.
+	// Deliberate deviation from the Python reference (spec 01§5.1), which has
+	// no kind check on this path; checked under the roster lock, before any
+	// read or write, so it covers `cswap add` and every `cswap login` route.
+	if rec != nil && rec.str("kind") == "api_key" {
+		return cerr.Validation("Account %s (%s) is an API-key account; an OAuth login cannot refresh it. Replace its key with 'cswap add-token', or remove the account first.",
+			accountNum, email)
+	}
 	matchedOrgName := ""
 	if rec != nil {
 		matchedOrgName = rec.str("organizationName")
@@ -404,24 +576,24 @@ func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, ema
 		}
 	}
 
-	creds, err := readActiveCredential(s)
+	creds, err := ad.src.Credential()
 	if err != nil {
 		return err
 	}
-	if err := rejectLiveAPIKeyCapture(creds); err != nil {
+	if err := rejectLiveAPIKeyCapture(creds, ad.w); err != nil {
 		return err
 	}
-	if err := rejectTokenHeldElsewhere(s, data, creds, email, orgUUID, ""); err != nil {
+	if err := rejectTokenHeldElsewhere(s, data, creds, email, orgUUID, "", ad.w); err != nil {
 		return err
 	}
-	configText, err := readLiveConfigText()
+	configText, err := ad.src.ConfigText()
 	if err != nil {
 		return err
 	}
-	if err := owner.reject(creds, email, configText); err != nil {
+	if err := ad.owner.reject(creds, email, configText, ad.w); err != nil {
 		return err
 	}
-	if err := rejectSetAsideRelanding(rec, accountNum, creds, owner.verifies(creds, email, configText)); err != nil {
+	if err := rejectSetAsideRelanding(rec, accountNum, creds, ad.owner.verifies(creds, email, configText)); err != nil {
 		return err
 	}
 
@@ -449,7 +621,7 @@ func addRefreshInPlace(s *store.Store, data *store.SequenceData, accountNum, ema
 		}
 	}
 	slotInt, _ := parseSlot(accountNum)
-	setActive(data, slotInt)
+	ad.markActive(data, slotInt)
 	data.LastUpdated = timestamp(s)
 	if err := s.WriteSequence(data); err != nil {
 		return err

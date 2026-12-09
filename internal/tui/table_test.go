@@ -1339,10 +1339,10 @@ func assertSpanStatesItsReason(t *testing.T, what, row, message string, width in
 // word; a width that cannot afford even that much flips the whole surface to
 // its per-row layout instead, which says it another way.
 //
-// The re-login sentinel's message is 82 columns — wider than most terminals —
-// so on this fixture the message is what the ladder is fighting at almost every
-// width, which is exactly the case a ladder measuring only its WINDOW rows
-// silently squeezes down to nothing.
+// The re-login sentinel's message is 71 columns — with its slot cell and
+// gutter, nearly an 80-column terminal — so on this fixture the message is
+// what the ladder is fighting at almost every width, which is exactly the case
+// a ladder measuring only its WINDOW rows silently squeezes down to nothing.
 func TestWindowTableSpanRowAlwaysStatesItsReason(t *testing.T) {
 	snap := heteroSnapshot(t)
 	panelSpans := map[string]string{
@@ -1392,7 +1392,7 @@ func TestWindowTableSpanRowAlwaysStatesItsReason(t *testing.T) {
 //     the row's behalf only as far as the message's FLOOR asks — the stub the row
 //     is guaranteed, "quarantined" plus the marker — because every column taken
 //     there comes out of every healthy account's email. The re-login sentinel's
-//     note is 82 columns; measured at its full width it would erase them all.
+//     note is 71 columns; measured at its full width it would erase them all.
 //
 // The widths are arithmetic: slot cell (6) + identity (30) + gutter (2) + the
 // 26-column message = 64 for the whole row; the row's own identity begins to
@@ -1492,7 +1492,7 @@ func TestWindowTableCountdownsSurviveALongSpanMessage(t *testing.T) {
 		},
 	}
 	// 62 columns of terminal is 60 of table: far too narrow for the sentinel's
-	// 82-column message, and roomy for the window row and both its countdowns.
+	// 71-column message, and roomy for the window row and both its countdowns.
 	lines := monitorLines(t, snap, 62)
 	assertNoWrap(t, accountsPanelText(snap, 62, true, nil, testNow), 62)
 	row := monitorSlotRow(t, lines, "2")
@@ -1516,7 +1516,7 @@ func TestWindowTableCountdownsSurviveALongSpanMessage(t *testing.T) {
 // each behind its two-space gutter — 59, which fits, so no countdown is shed
 // and rung (d) narrows nothing (the sentinel's floor, 4+19+2+9 = 34, is well
 // inside the 60). Rung (d) has nothing to do; measured against the span row's
-// message at its full width — 4+19+2+82 = 107 — it would drop the uncounted
+// message at its full width — 4+19+2+71 = 96 — it would drop the uncounted
 // Fable column, and the account's per-model window with it.
 func TestWindowTableSpanOverflowNeverCostsAColumn(t *testing.T) {
 	lg := windows(42, 63, scopedWindow{"Fable", 50})
@@ -1634,7 +1634,7 @@ func reloginRows(message string) []tableRow {
 // may cost every other account's row, which is nothing beyond its own FLOOR.
 // The label column is shared, so a ladder that sized it for a span row's full
 // message hands that message every column of every other row's email — and the
-// re-login sentinel's note is 82 columns, so one quarantined-or-expired slot
+// re-login sentinel's note is 71 columns, so one quarantined-or-expired slot
 // erases the identity of every healthy account beside it at every ordinary
 // terminal width.
 //
@@ -1673,7 +1673,7 @@ func TestSpanMessageNeverBuysTheSharedLabel(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				a, b := stripANSI(full.Lines[i].render()), stripANSI(floor.Lines[i].render())
 				if a != b {
-					t.Fatalf("%s at width %d: the healthy row reads %q beside the whole 82-column message "+
+					t.Fatalf("%s at width %d: the healthy row reads %q beside the whole message "+
 						"and %q beside the same message at its floor; a span message may claim no more of "+
 						"the SHARED label than its floor", surface.what, width, a, b)
 				}

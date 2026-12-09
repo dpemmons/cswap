@@ -305,11 +305,15 @@ func (e QuarantineEvent) JSON() map[string]any {
 	})
 }
 
-// Human implements Event.
+// Human implements Event. The recovery hint names `cswap login <n>` (DESIGN
+// A30): it signs the account in under a throwaway profile and refreshes the
+// slot in place, which also lifts the quarantine (a new refresh-token
+// fingerprint releases it), without touching the live login. A slot is
+// quarantined as a switch candidate, so it is not the active account — the one
+// target cswap login refuses (and explains how to renew instead).
 func (e QuarantineEvent) Human() string {
 	return fmt.Sprintf(
-		"Account-%s (%s) quarantined: %s. Log in with it and run "+
-			"'cswap --add-account --slot %s' to recover.",
+		"Account-%s (%s) quarantined: %s. Run 'cswap login %s' to recover.",
 		e.Number, e.Email, e.Reason, e.Number,
 	)
 }

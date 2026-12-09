@@ -458,3 +458,51 @@ func TestCLAUDEConfigDirHonored(t *testing.T) {
 		t.Errorf("ReadOAuthIdentity under CCD = (%q, %q, %v)", email, org, ok)
 	}
 }
+
+// TestParseOAuthIdentity pins the pure config-text parser cswap login reads a
+// throwaway sign-in profile with (DESIGN A30): the identity and org name come
+// from oauthAccount, null org fields read as "", and every text that is not a
+// JSON object carrying a non-blank string emailAddress is not an identity.
+func TestParseOAuthIdentity(t *testing.T) {
+	tests := []struct {
+		name                         string
+		text                         string
+		wantOK                       bool
+		wantEmail, wantOrg, wantName string
+	}{
+		{
+			name: "org account with name", wantOK: true,
+			text:      `{"oauthAccount": {"emailAddress": "a@corp.com", "organizationUuid": "org-1", "organizationName": "Corp"}, "projects": {}}`,
+			wantEmail: "a@corp.com", wantOrg: "org-1", wantName: "Corp",
+		},
+		{
+			name: "personal (null org fields)", wantOK: true,
+			text:      `{"oauthAccount": {"emailAddress": "p@x.com", "organizationUuid": null, "organizationName": null}}`,
+			wantEmail: "p@x.com",
+		},
+		{
+			name: "missing org keys", wantOK: true,
+			text:      `{"oauthAccount": {"emailAddress": "m@x.com"}}`,
+			wantEmail: "m@x.com",
+		},
+		{name: "blank email", text: `{"oauthAccount": {"emailAddress": ""}}`},
+		{name: "non-string email", text: `{"oauthAccount": {"emailAddress": 7}}`},
+		{name: "oauthAccount not an object", text: `{"oauthAccount": "a@x.com"}`},
+		{name: "no oauthAccount", text: `{"primaryApiKey": "k"}`},
+		{name: "empty text", text: ``},
+		{name: "json null", text: `null`},
+		{name: "top-level array", text: `[{"oauthAccount": {"emailAddress": "a@x.com"}}]`},
+		{name: "malformed", text: `{"oauthAccount": {`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			email, org, name, ok := ccfile.ParseOAuthIdentity(tc.text)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if email != tc.wantEmail || org != tc.wantOrg || name != tc.wantName {
+				t.Errorf("got (%q, %q, %q), want (%q, %q, %q)", email, org, name, tc.wantEmail, tc.wantOrg, tc.wantName)
+			}
+		})
+	}
+}

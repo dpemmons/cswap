@@ -174,7 +174,7 @@ func TestFormatUsageLines_SpendRow(t *testing.T) {
 func TestUsageEntryLines_SentinelNote(t *testing.T) {
 	entry := usage.WithSentinel(usage.UsageEntry{}, jsonout.UsageReloginRequired)
 	got := usageEntryLines(entry)
-	want := []string{"re-login needed — refresh token dead; log in with Claude Code, then run: cswap add"}
+	want := []string{"re-login needed — login expired or refresh token dead; run: cswap login"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("usageEntryLines = %q want %q", got, want)
 	}

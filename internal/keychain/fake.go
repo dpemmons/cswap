@@ -4,7 +4,10 @@
 
 package keychain
 
-import "sync"
+import (
+	"maps"
+	"sync"
+)
 
 // Fake is an in-memory KeychainClient for tests on any platform.
 type Fake struct {
@@ -52,6 +55,14 @@ func (f *Fake) Exists(service, account string) bool {
 	defer f.mu.Unlock()
 	_, ok := f.m[key(service, account)]
 	return ok
+}
+
+// Snapshot returns a copy of every stored item, keyed by (service, account),
+// for tests that assert nothing was written.
+func (f *Fake) Snapshot() map[[2]string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return maps.Clone(f.m)
 }
 
 var _ KeychainClient = (*Fake)(nil)

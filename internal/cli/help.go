@@ -53,6 +53,8 @@ Commands:
   cswap export <path>              export accounts
   cswap import <path>              import accounts
   cswap doctor [--json] [--fix]    find logins holding another account's token
+  cswap login [num|email]          sign an account in again (live login untouched)
+  cswap login --check              list accounts that need a login
   cswap tui                        interactive dashboard (also: bare cswap)
   cswap watch                      dashboard, opened on the live watch page
   cswap menubar                    macOS menu bar app

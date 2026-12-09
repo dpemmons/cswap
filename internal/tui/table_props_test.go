@@ -2200,7 +2200,7 @@ func TestReferenceWidthReadsNoSpanMessage(t *testing.T) {
 		full, floor := reloginRows(note), reloginRows(stub)
 		wantRef := measureTable(full, widestClock(), s.opts).fullWidth()
 		if got := measureTable(floor, widestClock(), s.opts).fullWidth(); got != wantRef {
-			t.Fatalf("surface=%s: the reference width is %d beside an 82-column message and %d beside "+
+			t.Fatalf("surface=%s: the reference width is %d beside the re-login message and %d beside "+
 				"the same message at its floor; the bar every account is priced against may not read one "+
 				"account's reason text", s.name, wantRef, got)
 		}
@@ -2252,7 +2252,7 @@ func TestReferenceWidthReadsNoSpanMessage(t *testing.T) {
 		t.Fatal("the sweep proves nothing: the panel never drew the table")
 	}
 	if long != short {
-		t.Fatalf("the panel draws its table from %d beside an 82-column re-login note and from %d beside "+
+		t.Fatalf("the panel draws its table from %d beside the re-login note and from %d beside "+
 			"the same note cut to its floor: one account's reason text decides whether every other "+
 			"account gets columns", long, short)
 	}

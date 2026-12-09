@@ -1155,8 +1155,9 @@ func assertTruncation(t *testing.T, what, got, whole string, width int) {
 
 // TestCandidatesPanelNeverWrapsAtAnyWidth fixes the never-wrap contract for EVERY
 // row shape, not just the readable usage rows: a quarantined, sentinel or
-// usage-unknown row carries a label wider than most terminals (the re-login
-// sentinel's label alone is 82 columns) and must be fitted like any other row.
+// usage-unknown row carries a label that, with its row's other cells, fills
+// most terminals (the re-login sentinel's label alone is 71 columns) and must be
+// fitted like any other row.
 //
 // Measured on the RENDERED panel, line by line, with all four shapes present at
 // once: a row whose leading newline sits inside a styled segment pads the line
@@ -1225,18 +1226,19 @@ func TestCandidatesPanelWithCountdownsNeverWrapsAtAnyWidth(t *testing.T) {
 // same precedence, through its shared label column, which
 // TestWindowTableSpanPrecedence pins.)
 func TestCandidateLabelRowFitsWidth(t *testing.T) {
-	// "   4  sentinel.person@example.com  re-login needed — refresh token dead;
-	// log in with Claude Code, then run: cswap add": 6 + 27 + 2 + 82 = 117 columns.
+	// "   4  sentinel.person@example.com  re-login needed — login expired or
+	// refresh token dead; run: cswap login": 6 + 27 + 2 + 71 = 106 columns; the
+	// email is down to its bare marker at 6 + 1 + 2 + 71 = 80.
 	const email = "sentinel.person@example.com"
 	full := sentinelLabel(jsonout.UsageReloginRequired)
-	for _, width := range []int{117, 116, 100, 91, 90, 60, 30, 12} {
+	for _, width := range []int{106, 105, 95, 80, 79, 60, 30, 12} {
 		var rt richText
 		rt.addText(candidateLabelRow("4", email, full, colMuted, width))
 		assertNoWrap(t, rt, width)
 		gotEmail, gotLabel := rowParts(t, panelRow(t, rt, "4"), "4")
 		assertTruncation(t, "email", gotEmail, email, width)
 		assertTruncation(t, "label", gotLabel, full, width)
-		if width >= 117 && (gotEmail != email || gotLabel != full) {
+		if width >= 106 && (gotEmail != email || gotLabel != full) {
 			t.Errorf("at width %d the row fits whole, got %q + %q", width, gotEmail, gotLabel)
 		}
 		// Precedence: the label only starts truncating once the email has clipped

@@ -72,6 +72,17 @@ func fetchAccountUsage(s *store.Store, info AccountInfo) usage.FetchRecord {
 		}
 	}
 
+	// The backup's login is past its hard expiry (DESIGN A30): its refresh token
+	// can only answer invalid_grant, which would record an auth-dead strike.
+	// staticUsageSentinel normally catches this before any fetch is scheduled;
+	// this re-check closes the window where the session profile it consulted
+	// changed (its access token aged out, or its session exited) before this
+	// read. A sentinel record is a no-op in usage.Store.Record, so nothing is
+	// persisted.
+	if oauth.LoginExpired(info.Creds, s.Clk.Now()) {
+		return usage.FetchRecord{Sentinel: jsonout.UsageReloginRequired}
+	}
+
 	outcome := oauth.TryFetchUsageForAccount(backgroundCtx(), s.OAuth, num, info.Email, info.Creds, hasLiveSession, persist)
 	return recordFromOutcome(outcome)
 }

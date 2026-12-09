@@ -71,7 +71,7 @@ func TestSetAsideSentinelHasNoLastSeen(t *testing.T) {
 func TestStateNotesSetAside(t *testing.T) {
 	notes := stateNotes(reporting.AccountSnapshot{
 		Number: "3", Email: "c@x.com", IsActive: true, Disabled: true, SetAside: true, SetAsideOwner: "owner@x.com",
-	})
+	}, 0)
 	if len(notes) != 3 {
 		t.Fatalf("notes = %+v, want active, disabled, set aside", notes)
 	}
@@ -79,7 +79,7 @@ func TestStateNotesSetAside(t *testing.T) {
 	if last.text != "   "+setAsideMarkerText || last.style.Fg != colSevWarn {
 		t.Errorf("set-aside note = %+v", last)
 	}
-	if got := stateNotes(reporting.AccountSnapshot{Number: "4", Email: "d@x.com"}); len(got) != 0 {
+	if got := stateNotes(reporting.AccountSnapshot{Number: "4", Email: "d@x.com"}, 0); len(got) != 0 {
 		t.Errorf("plain row has notes: %+v", got)
 	}
 }

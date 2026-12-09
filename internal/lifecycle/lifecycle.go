@@ -332,10 +332,11 @@ func readActiveCredential(s *store.Store) (string, error) {
 }
 
 // rejectLiveAPIKeyCapture is _reject_live_api_key_capture (spec 01§5.1 step 4):
-// refuse to snapshot a live managed key as a kindless OAuth account.
-func rejectLiveAPIKeyCapture(creds string) error {
+// refuse to snapshot a managed key as a kindless OAuth account. w names the
+// login being added (source.go, DESIGN A30).
+func rejectLiveAPIKeyCapture(creds string, w addWording) error {
 	if credstore.LooksLikeAPIKey(creds) {
-		return cerr.Validation("Active login is an API-key account. Add it with 'cswap --add-token sk-ant-api...' instead of --add-account.")
+		return cerr.Validation("%s", w.apiKey)
 	}
 	return nil
 }
@@ -363,7 +364,10 @@ func rejectLiveAPIKeyCapture(creds string) error {
 // live pair is consistent. That record is skipped, and keeps its verdict and
 // its bytes; it is the state doctor leaves after relabelling the live login
 // onto a slot it set aside while the old label's slot held the same login.
-func rejectTokenHeldElsewhere(s *store.Store, data *store.SequenceData, creds, email, orgUUID, skipSlot string) error {
+//
+// w names the login being added and its remedies (source.go, DESIGN A30); the
+// live wording is the message `cswap add` has always printed.
+func rejectTokenHeldElsewhere(s *store.Store, data *store.SequenceData, creds, email, orgUUID, skipSlot string, w addWording) error {
 	key := oauthTokenKey(creds)
 	if key == "" {
 		return nil
@@ -389,12 +393,12 @@ func rejectTokenHeldElsewhere(s *store.Store, data *store.SequenceData, creds, e
 		if err != nil || oauthTokenKey(stored) != key {
 			continue
 		}
-		return cerr.Validation("The current login's token is already stored for Account %s (%s), "+
-			"but the current login says it is %s. One login belongs to one account, so either the "+
-			"current credential and account details come from different logins, or Account %s was "+
-			"saved under the wrong account. Nothing was saved. If Account %s is wrong, log in as %s "+
-			"and re-add it, or remove it with 'cswap remove %s'; otherwise log in again as %s and retry.",
-			num, otherEmail, email, num, num, otherEmail, num, email)
+		return cerr.Validation("%s's token is already stored for Account %s (%s), "+
+			"but %s says it is %s. One login belongs to one account, so either %s "+
+			"come from different logins, or Account %s was saved under the wrong account. Nothing "+
+			"was saved. If Account %s is wrong, %s, or remove it with 'cswap remove %s'; otherwise %s.",
+			capitalize(w.subject), num, otherEmail, w.subject, email, w.pair, num,
+			num, fmt.Sprintf(w.readdAs, otherEmail), num, fmt.Sprintf(w.retryAs, email))
 	}
 	return nil
 }

@@ -102,12 +102,14 @@ func accountName(acc reporting.AccountSnapshot) string {
 
 // stateNotes are the markers an account row carries after its label, in the
 // account card's order and colours (accountCardText): active first, then
-// disabled, then set aside. The remove list needs them all — removing the
-// account you are signed in to, one you deliberately held out of rotation, and
-// one whose stored credential holds somebody else's token are different acts,
-// and none is legible from the identity alone (Go-side deviation, DESIGN A21;
-// set aside, DESIGN A29).
-func stateNotes(acc reporting.AccountSnapshot) []menuNote {
+// disabled, then set aside, then the login-expiry marker dated at now
+// (fractional Unix seconds; loginMarker, DESIGN A30). The remove list needs them
+// all — removing the account you are signed in to, one you deliberately held
+// out of rotation, and one whose stored credential holds somebody else's token
+// are different acts, and none is legible from the identity alone (Go-side
+// deviation, DESIGN A21; set aside, DESIGN A29); the refresh list needs the
+// login marker most, since refreshing cannot outlive a login's hard expiry.
+func stateNotes(acc reporting.AccountSnapshot, now float64) []menuNote {
 	var notes []menuNote
 	if acc.IsActive {
 		notes = append(notes, menuNote{"   ● active", segStyle{Fg: colAccent, Bold: true}})
@@ -116,6 +118,9 @@ func stateNotes(acc reporting.AccountSnapshot) []menuNote {
 		notes = append(notes, menuNote{"   (disabled)", segStyle{Fg: colSevWarn}})
 	}
 	if mk := acc.SetAsideMarker(); mk != "" {
+		notes = append(notes, menuNote{"   " + mk, segStyle{Fg: colSevWarn}})
+	}
+	if mk := loginMarker(acc, now); mk != "" {
 		notes = append(notes, menuNote{"   " + mk, segStyle{Fg: colSevWarn}})
 	}
 	return notes
@@ -129,7 +134,7 @@ func (d *dashboardScreen) removeEntries(m *Model) []menuEntry {
 		entries = append(entries, menuEntry{
 			label:    fmt.Sprintf("%s  %s  [%s]", acc.Number, accountName(acc), acc.DisplayTag()),
 			actionID: "remove:" + acc.Number,
-			notes:    stateNotes(acc),
+			notes:    stateNotes(acc, m.nowSeconds()),
 		})
 	}
 	return append(entries, backEntry)
@@ -145,7 +150,7 @@ func (d *dashboardScreen) refreshEntries(m *Model) []menuEntry {
 		entries = append(entries, menuEntry{
 			label:    fmt.Sprintf("%s  %s  [%s]", acc.Number, accountName(acc), acc.DisplayTag()),
 			actionID: "refresh:" + acc.Number,
-			notes:    stateNotes(acc),
+			notes:    stateNotes(acc, m.nowSeconds()),
 		})
 	}
 	return append(entries, backEntry)

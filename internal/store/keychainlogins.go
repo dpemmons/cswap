@@ -15,8 +15,10 @@
 //     cswap's own "claude-swap" backups are never touched;
 //   - the account is keychain.AccountName(), the one Claude Code writes under;
 //   - the service is not the hash of a cswap session profile directory (those
-//     are cswap's own, bootstrapped from a slot) nor of the current
-//     CLAUDE_CONFIG_DIR (that is the live login doctor inspects as such).
+//     are cswap's own, bootstrapped from a slot), of the current
+//     CLAUDE_CONFIG_DIR (that is the live login doctor inspects as such), nor
+//     of a live cswap login sign-in profile (DESIGN A30: an in-flight login a
+//     concurrent prune must not remove; a dead one's leftover stays visible).
 //
 // Deletion and write-back are compare-and-act: the item is re-read immediately
 // before and the caller's expected bytes must match exactly, because a Claude
@@ -136,9 +138,11 @@ func (s *Store) allowKeychainLogin(service string) error {
 // excludedLoginServices is the set of hashed services that have the login
 // shape but are not orphans: every cswap session profile's (each directory
 // under sessions/, and every roster slot's profile path whether or not it
-// exists yet) and the current CLAUDE_CONFIG_DIR's. Claude Code hashes the
-// unresolved directory string, so these are computed from the same strings
-// cswap hands it.
+// exists yet), the current CLAUDE_CONFIG_DIR's, and every live cswap login
+// sign-in profile's cfg (DESIGN A30; liveLoginDirs — a profile whose owner
+// lock the probe could take is dead and its leftover item stays an orphan).
+// Claude Code hashes the unresolved directory string, so these are computed
+// from the same strings cswap hands it.
 func (s *Store) excludedLoginServices() map[string]bool {
 	out := map[string]bool{}
 	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
@@ -157,6 +161,9 @@ func (s *Store) excludedLoginServices() map[string]bool {
 			rec, _ := recordFor(data, num)
 			out[sessprofile.KeychainServiceName(s.SessionDir(num, strField(rec, "email")))] = true
 		}
+	}
+	for _, root := range s.liveLoginDirs() {
+		out[sessprofile.KeychainServiceName(filepath.Join(root, loginCfgName))] = true
 	}
 	return out
 }
