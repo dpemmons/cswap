@@ -222,13 +222,41 @@ expiry, to allow for clock skew.
   about this account. An active set-aside account keeps the live login's
   expiry.
 
+**Estimated renewal.** No Anthropic endpoint reports when a subscription is
+next billed. Claude Code records when it was created, as
+`oauthAccount.subscriptionCreatedAt` in its config (an ISO-8601 UTC time), and
+a monthly subscription renews on that day of the month at that time of day,
+UTC. `list` (and the account list a human `cswap switch` prints after it
+switches) shows the next such time after now as a dim line under the usage
+lines: `renews ~Dec 14 (estimated from subscription date)`, the month and day
+in local time. When the month is shorter than the day, it renews on the
+month's last day: a subscription created on the 31st renews on Feb 28 (29 in
+a leap year) and Apr 30, and on the 31st in months that have one.
+
+- The active row reads the live config (`~/.claude.json`, or
+  `$CLAUDE_CONFIG_DIR/.claude.json`), which Claude Code keeps current. Every
+  other row reads the account's stored config copy (`configs/`), which is as
+  old as the last time cswap saved the account.
+- The date is used only when the config's `oauthAccount` is the row's own
+  account: the same email and organization UUID.
+- There is no line when the date is absent or unparseable, on an API-key
+  account, or on an inactive set-aside account, whose stored files were saved
+  alongside another account's token. An active set-aside account keeps the
+  live config's date. A missing estimate is never an error.
+- It is an estimate. A plan change can move the billing date, annual billing
+  cannot be told apart from monthly, and a cancellation or a failed payment
+  does not show.
+
+`cswap status` and the TUI do not show it. See `docs/DESIGN.md` A33.
+
 `cswap login --check` lists the accounts that need a login, and `cswap login`
 signs them in again (see `cswap login`).
 
 ### Files
 
 Reads `sequence.json`, per-account `configs/` and `credentials/`, and
-`cache/usage.json` from the backup root. Writes nothing.
+`cache/usage.json` from the backup root, and Claude Code's live config
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`). Writes nothing.
 
 ### Exit status
 
@@ -277,6 +305,7 @@ Present only when applicable (additive, schemaVersion 1):
 | `setAside` | object | The account is set aside. The object is the roster's verdict verbatim: `reason` (`foreign-token`), `ownerEmail`, `ownerOrg` (the token owner's organization UUID), `fingerprint` (the credential fingerprint the verdict was reached on, never a token), `at` (when it was written) and `via` (`profile`). |
 | `loginExpiresAt` | string (ISO-8601 UTC) | The login's hard expiry is known (see Login expiry above). Second precision, `Z` suffix. The active row's value comes from the live login. Present whether or not `usage` is. Absent on an inactive set-aside row, whose stored credential is another account's. |
 | `usageRateLimited` | `true` | The usage endpoint refused the account's most recent recorded fetch with `http-429` (the row reads rate-limited in the human list). Present whatever `usageStatus` says: `ok` while the last reading is still trusted, `unavailable` after. It says why the reading is old; it carries no retry time and no estimate. |
+| `estimatedRenewalAt` | string (ISO-8601 UTC) | A monthly renewal could be estimated from the account's subscription date (see Estimated renewal above). Second precision, `Z` suffix. An estimate, not a billing record. `list --json` only; the `status --json` active object never carries it. |
 
 The `usageStatus` enumeration:
 
@@ -314,15 +343,18 @@ $ cswap list
 Accounts:
   1: alice@example.com [personal] (active)
      rate-limited by your running sessions · retry in 3m
+     renews ~Dec 14 (estimated from subscription date)
 
   2: dev (bob@example.com) [personal]
      rate-limited by the usage endpoint
+     renews ~Dec 27 (estimated from subscription date)
 
   3: key@example.com [personal]
      API key (no quota)
 
   5: carol@example.com [personal] (disabled)
      rate-limited by the usage endpoint
+     renews ~Jan 3 (estimated from subscription date)
 ```
 
 ### See also
@@ -3720,7 +3752,8 @@ payload carries `"schemaVersion": 1`.
   event, one per line.
 - **Additive rule.** Under schemaVersion 1 the schema only grows: optional keys
   (`alias`, `disabled`, `atLimit`, `limitingWindows`, `usageFetchedAt`,
-  `usageAgeSeconds`, `setAside`, `loginExpiresAt`, `usageRateLimited`, and the window sub-keys
+  `usageAgeSeconds`, `setAside`, `loginExpiresAt`, `usageRateLimited`,
+  `estimatedRenewalAt`, and the window sub-keys
   `resetsAt`, `countdown`, `clock`)
   are present only when they apply and omitted otherwise; no existing key
   changes type or meaning. Consumers must ignore unknown keys and, for `auto`,
@@ -3804,6 +3837,10 @@ payload carries `"schemaVersion": 1`.
     it. cswap records that wait in a `retryAfterUntil` key of
     `cache/usage.json` rows, which claude-swap (Python) ignores and does not
     clear.
+  - `cswap list` shows an estimated monthly renewal date (`renews ~Dec 14
+    (estimated from subscription date)`). The line and the additive
+    `list --json` key `estimatedRenewalAt` are Go-only. claude-swap (Python)
+    does not read `subscriptionCreatedAt`.
 
 ## NOTES
 

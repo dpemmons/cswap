@@ -221,6 +221,18 @@ func LoginExpiryFields(expiresAt *time.Time) map[string]any {
 	return map[string]any{"loginExpiresAt": isoUTCTime(*expiresAt)}
 }
 
+// RenewalEstimateFields returns the additive estimatedRenewalAt field — the
+// estimated next monthly subscription renewal (DESIGN A33) as an ISO-8601 UTC
+// string at seconds precision, the same shape as loginExpiresAt. It is present
+// only when an estimate exists and OMITTED when at is nil (schemaVersion 1 is
+// additive). Only `cswap list --json` rows carry it.
+func RenewalEstimateFields(at *time.Time) map[string]any {
+	if at == nil {
+		return map[string]any{}
+	}
+	return map[string]any{"estimatedRenewalAt": isoUTCTime(*at)}
+}
+
 // isoUTCTime formats a time as UTC ISO8601 at seconds precision with a Z suffix,
 // truncating sub-second precision exactly as isoUTCSeconds floors.
 func isoUTCTime(t time.Time) string {
@@ -268,13 +280,18 @@ type RowOpts struct {
 	// endpoint refused with http-429 (DESIGN A31); it becomes the optional
 	// usageRateLimited key (RateLimitFields).
 	UsageRateLimited bool
+	// EstimatedRenewalAt is the estimated next monthly subscription renewal
+	// (DESIGN A33), nil when unknown; it becomes the optional
+	// estimatedRenewalAt key (RenewalEstimateFields).
+	EstimatedRenewalAt *time.Time
 }
 
 // AccountRow builds the account row map. alias is present only when non-empty;
 // disabled only when true; setAside only when the slot is set aside; freshness
 // fields only alongside a non-null usage; loginExpiresAt only when the login's
 // hard expiry is known (DESIGN A30); usageRateLimited only when the latest
-// recorded fetch was a 429 (DESIGN A31).
+// recorded fetch was a 429 (DESIGN A31); estimatedRenewalAt only when a
+// renewal could be estimated (DESIGN A33).
 func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEntry any, opts RowOpts) map[string]any {
 	status, usage := UsageFields(usageEntry)
 	row := map[string]any{
@@ -312,6 +329,9 @@ func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEn
 		row[k] = v
 	}
 	for k, v := range RateLimitFields(opts.UsageRateLimited) {
+		row[k] = v
+	}
+	for k, v := range RenewalEstimateFields(opts.EstimatedRenewalAt) {
 		row[k] = v
 	}
 	return row

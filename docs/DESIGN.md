@@ -5119,3 +5119,110 @@ were re-baselined to the hinted note (`sentinelLadder(acc)[0]`).
 Measured on 2026-12-09, at the tree committed with this section: 16 mutation
 probes, one edit each applied in isolated copies, all red; every test named
 above reddened by at least one.
+
+## A33. Estimated subscription renewal in `cswap list` (Go-side extension)
+
+**What it is.** `cswap list` shows, per account, when its monthly subscription
+is next expected to renew: a dim line under the usage lines, `renews ~Dec 14
+(estimated from subscription date)`, and on `list --json` rows the optional
+key `estimatedRenewalAt` (ISO-8601 UTC, second precision, absent when
+unknown; schemaVersion 1 stays additive). The account list a human `cswap
+switch` prints after it switches is the same renderer (`PostSwitchList`), so
+it shows the line too; that was kept, as it is the list. `cswap status` (human
+and JSON) and the TUI are unchanged.
+
+**Why it is an estimate.** No API reports the next billing date. Claude
+Code's `oauthAccount` block records `subscriptionCreatedAt` (ISO-8601 UTC with
+fractional seconds, e.g. `2026-07-14T03:16:17.755145Z`) beside `billingType`
+(`stripe_subscription`) and `organizationType`. A Stripe monthly subscription
+bills on its billing-cycle anchor, which is the creation instant unless
+something moved it, so the estimate is that anchor projected forward.
+
+**The rule** (`reporting/renewal.go`, `nextRenewal`, a pure function). The
+estimate is the first instant strictly after now that has the anchor's day of
+month and the anchor's UTC time of day, the day clamped to the month's last
+day. The clamp is taken from the anchor every month, never carried forward: a
+31st renews Feb 28 (29 in a leap year), Mar 31, Apr 30. A now exactly at a
+renewal instant yields the next month's. A now before the anchor (clock skew)
+counts from the anchor, whose own instant is the purchase. The human line
+shows month and day in local time; the estimate is always less than a month
+out, so no year is shown. The `~` and the word "estimated" are part of the
+wording on purpose.
+
+**Source** (`renewalEstimate`, called only from `list.go`).
+
+- The active row reads the live config, `paths.GetGlobalConfigPath()`: the
+  same file active detection reads (`ccfile.ReadOAuthIdentity`), so
+  `CLAUDE_CONFIG_DIR` and the legacy `.config.json` are honoured identically.
+  Claude Code keeps it current.
+- Every other row reads its stored config copy
+  (`configs/.claude-config-N-<email>.json`, `Store.ReadAccountConfig`).
+- The date is used only if the config's `oauthAccount` names the row's own
+  identity: `emailAddress` equal to the record's email and
+  `organizationUuid` (null or missing read as `""`, as
+  `ccfile.ParseOAuthIdentity` reads it) equal to the record's.
+- No estimate for an API-key record, for an inactive set-aside row, or when
+  the field is missing, not a string, or not RFC 3339. A missing estimate is
+  silent; nothing here returns an error.
+
+Set-aside decision: a set-aside slot's config copy is labelled with the slot's
+own identity, so the identity check alone would pass. But the slot was
+verified to hold another account's token (A29), and its stored files were
+saved alongside that token, possibly by a Claude Code running on it; the copy
+cannot be trusted to describe this account's billing. The guard is
+`AccountInfo.LoginExpiresAt`'s (A30): an inactive set-aside row shows nothing,
+an active one keeps the live config's date. Shared-token rows are not
+suppressed: their config copy is their own, and the identity check covers a
+copy that names someone else.
+
+**Caveats** (stated in the reference, not detected):
+
+- A plan change (for example a Max tier change) or a billing-anchor reset can
+  move the real billing date; `subscriptionCreatedAt` may not follow it.
+- Annual billing is indistinguishable from monthly in the recorded fields;
+  an annual subscriber sees a monthly date.
+- A cancellation, a pending cancellation or a failed payment is invisible; the
+  line keeps showing a date.
+- A stored copy is only as fresh as the last time cswap saved the account
+  (for example an add, or a switch away from it); the active row's live
+  config is the only one Claude
+  Code updates.
+
+**Pins.** Each edit below reddens the test after it:
+
+- `reporting/renewal.go`: this month's candidate computed for next month:
+  `TestNextRenewal_LaterThisMonth`; the roll to next month disabled:
+  `TestNextRenewal_PassedThisMonthRollsToNext`; `!c.After` weakened to
+  `c.Before`: `TestNextRenewal_ExactNowIsNotNext`; the clamp disabled:
+  `TestNextRenewal_MonthEndClamp`; `daysIn` fixed to a non-leap year:
+  `TestNextRenewal_LeapYear`; the next month as `m%12+1` without the year:
+  `TestNextRenewal_YearRollover`; the before-anchor guard dropped:
+  `TestNextRenewal_NowBeforeAnchor`; the anchor not converted to UTC:
+  `TestNextRenewal_UsesUTCTimeOfDay`; the parse layout changed:
+  `TestSubscriptionAnchor_ParsesFractionalUTC`; a parse failure on an empty
+  value ignored: `TestSubscriptionAnchor_RejectsMissingOrBad`; the email
+  check dropped: `TestSubscriptionAnchor_EmailMismatch`; the organization
+  check dropped: `TestSubscriptionAnchor_OrgMismatch`; the active row reading
+  its stored copy: `TestRenewalEstimate_ActiveReadsLiveConfig`; the wrong slot
+  copy read: `TestRenewalEstimate_InactiveReadsSlotConfig`; the default
+  profile's config read instead of `CLAUDE_CONFIG_DIR`'s:
+  `TestRenewalEstimate_HonorsClaudeConfigDir`; the API-key guard dropped:
+  `TestRenewalEstimate_APIKeyRecordHasNone`; the set-aside guard dropped:
+  `TestRenewalEstimate_InactiveSetAsideHasNone`; the date formatted in UTC:
+  `TestRenewalClause_LocalMonthDay`;
+- `jsonout/jsonout.go`, `RenewalEstimateFields` returning no key:
+  `TestBuildListPayload_EstimatedRenewalAt`;
+- `reporting/list.go`, the line never printed, or the wording changed:
+  `TestRenderAccounts_RenewalLine` (which also pins the line's place, after
+  the usage lines and directly above the `--token-status` line); the record's
+  kind not passed to the estimate, on the JSON or the human path:
+  `TestList_APIKeyRowHasNoRenewal`;
+- `reporting/status.go`, the status active object given the key:
+  `TestStatusPayload_HasNoEstimatedRenewal`.
+
+No existing test was re-baselined: no existing fixture carries
+`subscriptionCreatedAt`.
+
+Measured on 2026-12-09, at the tree committed with this section: 25 mutation
+probes, one edit each applied in isolated copies, all red; every test named
+above reddened by at least one.

@@ -200,15 +200,18 @@ $ cswap list
 Accounts:
   1: alice@example.com [personal] (active)
      rate-limited by your running sessions · retry in 3m
+     renews ~Dec 14 (estimated from subscription date)
 
   2: dev (bob@example.com) [personal]
      rate-limited by the usage endpoint
+     renews ~Dec 27 (estimated from subscription date)
 
   3: key@example.com [personal]
      API key (no quota)
 
   5: carol@example.com [personal] (disabled)
      rate-limited by the usage endpoint
+     renews ~Jan 3 (estimated from subscription date)
 ```
 
 Markers, per line:
@@ -252,6 +255,20 @@ account inside that wait. Refreshing one account says `<name> is rate-limited
 · retry in 3m` instead; refreshing all says which accounts it skipped, as in
 `Refreshing usage for all accounts… (skipping <name>: retry in 3m)`.
 
+A dim `renews ~Dec 14 (estimated from subscription date)` line follows the
+usage lines of a subscription account. It is an estimate, not a billing
+record: no Anthropic endpoint reports the next billing date, so cswap takes
+the day of the month (and UTC time of day) the subscription was created,
+which Claude Code records in the account's `oauthAccount`, and shows the next
+time that day comes round, clamped to the month's last day. The active
+account's date comes from the live `~/.claude.json`; every other account's
+from the copy cswap saved when it last stored the account. A plan change can
+move the real billing date, annual billing looks the same as monthly, and a
+cancelled or failed subscription still shows a date. The line is absent when
+the date is unknown, for an API-key account, and for an inactive set-aside
+account. `cswap list --json` carries it as `estimatedRenewalAt`; `cswap
+status` and the TUI do not show it.
+
 Add `--token-status` for each OAuth account's token expiry and refresh state,
 and its login's hard expiry when that is known:
 
@@ -260,6 +277,7 @@ $ cswap list --token-status
 Accounts:
   1: alice@example.com [personal] (active)
      rate-limited by your running sessions · retry in 3m
+     renews ~Dec 14 (estimated from subscription date)
      • oauth: fresh, refresh token yes, expires 14:05 in 3h 12m, login expires Jan 6 10:11 in 29d 23h
   ...
 ```

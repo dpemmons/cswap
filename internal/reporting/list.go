@@ -69,6 +69,7 @@ func ListAccounts(s *store.Store, showTokenStatus, jsonOut bool, fetch map[strin
 func buildListPayload(s *store.Store, infos []AccountInfo, entries map[string]usage.UsageEntry) map[string]any {
 	data, _ := s.ReadSequence()
 	models := configuredModels(s)
+	now := s.Clk.Now()
 	var activeNum any
 	accounts := make([]any, 0, len(infos))
 	for _, info := range infos {
@@ -77,6 +78,7 @@ func buildListPayload(s *store.Store, infos []AccountInfo, entries map[string]us
 			activeNum = info.Number
 		}
 		entry := entries[num]
+		rec, _ := recordFor(data, num)
 		atLimit, limiting := atLimitFor(entry.DecisionValue(), models)
 		accounts = append(accounts, jsonout.AccountRow(
 			info.Number, info.Email, info.OrgName, info.OrgUUID, info.IsActive,
@@ -92,6 +94,8 @@ func buildListPayload(s *store.Store, infos []AccountInfo, entries map[string]us
 				LoginExpiresAt:  info.LoginExpiresAt(),
 				// DESIGN A31: the latest recorded fetch was a 429.
 				UsageRateLimited: entry.RateLimited(),
+				// DESIGN A33: the next monthly renewal, estimated.
+				EstimatedRenewalAt: renewalEstimate(s, info, recStr(rec, "kind"), now),
 			},
 		))
 	}
@@ -137,7 +141,8 @@ func setAsideJSON(a *store.SetAside) map[string]any {
 // alias-first label, the org tag, and active/disabled/set-aside markers, then the
 // yellow login-expiry marker (DESIGN A30, warn window from LoginWarnDays); usage lines are
 // indented 5 spaces, a rate-limited row's note first (DESIGN A31: "by your
-// running sessions" and the engine's estimate on the active row); duplicate/lockstep warnings follow (unclaimed credentials
+// running sessions" and the engine's estimate on the active row), then the dim
+// estimated-renewal line (DESIGN A33) and the --token-status line; duplicate/lockstep warnings follow (unclaimed credentials
 // are deliberately not shown); then the running-instances block.
 func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries map[string]usage.UsageEntry, showTokenStatus bool) {
 	data, _ := s.ReadSequence()
@@ -175,6 +180,9 @@ func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries ma
 		slot := noteSlot{num: num, active: info.IsActive, kind: recStr(rec, "kind")}
 		for _, line := range accountUsageLines(entries[num], rl, nowS, slot) {
 			fmt.Fprintf(w, "     %s\n", line)
+		}
+		if at := renewalEstimate(s, info, slot.kind, now); at != nil {
+			fmt.Fprintf(w, "     %s\n", printer.Dimmed(renewalClause(*at)))
 		}
 		if showTokenStatus {
 			if ts, ok := oauth.BuildTokenStatus(info.Creds, now); ok && ts != "" {
