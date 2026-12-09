@@ -66,6 +66,19 @@ type AccountSnapshot struct {
 	// another account's token (AccountInfo.LoginExpiresAt). LoginExpiryMarker
 	// renders it.
 	LoginExpiresAt *time.Time
+	// RateLimit is the row's rate-limit state (DESIGN A31): nil unless the
+	// latest recorded fetch was a 429; BySessions on the active row, which
+	// alone carries the auto-switch engine's estimate. The snapshot derives it
+	// once so the TUI re-derives nothing (the A18 pattern).
+	RateLimit *RateLimit
+}
+
+// RetryWait is the time left (seconds) in the server's Retry-After window of
+// the row's latest recorded fetch at now (epoch s); ok is false outside it
+// (DESIGN A31). It is Usage.RetryWait, the one rule the forced reserve also
+// applies; the TUI's refresh keys and the card's retry clause read it.
+func (a AccountSnapshot) RetryWait(now float64) (float64, bool) {
+	return a.Usage.RetryWait(now)
 }
 
 // DisplayTag returns the org tag for display: the org name, or "personal".
@@ -113,10 +126,13 @@ func Snapshot(s *store.Store, fetch map[string]bool) *AccountsSnapshot {
 }
 
 // SnapshotForced is Snapshot after fetching the accounts in force regardless of
-// their poll plan, serve TTL or backoff — the user asked for fresh numbers —
-// while every other account is collected under fetch exactly as Snapshot would
-// (so a store-only caller's empty set still fetches nothing else). Slots whose
-// usage cannot be fetched (a dead token, no credentials) keep their sentinel.
+// their poll plan, serve TTL or cswap's own backoff — the user asked for fresh
+// numbers — while every other account is collected under fetch exactly as
+// Snapshot would (so a store-only caller's empty set still fetches nothing
+// else). Slots whose usage cannot be fetched (a dead token, no credentials)
+// keep their sentinel, and a slot inside the server's Retry-After window of a
+// 429 is not fetched (DESIGN A31): its row keeps the last reading and says
+// when to retry.
 func SnapshotForced(s *store.Store, fetch, force map[string]bool) *AccountsSnapshot {
 	infos := BuildAccountsInfo(s)
 	return snapshotOf(s, infos, collectUsageEntries(s, infos, fetch, force))
@@ -125,6 +141,7 @@ func SnapshotForced(s *store.Store, fetch, force map[string]bool) *AccountsSnaps
 func snapshotOf(s *store.Store, infos []AccountInfo, entries map[string]usage.UsageEntry) *AccountsSnapshot {
 	data, _ := s.ReadSequence()
 	models := configuredModels(s)
+	rlModels, burn := rateLimitInputs(s)
 
 	var activeNumber string
 	accounts := make([]AccountSnapshot, 0, len(infos))
@@ -154,6 +171,7 @@ func snapshotOf(s *store.Store, infos []AccountInfo, entries map[string]usage.Us
 			AtLimit:          atLimit,
 			LimitingWindows:  limiting,
 			LoginExpiresAt:   info.LoginExpiresAt(),
+			RateLimit:        rateLimitOf(entries[num], info.IsActive, rlModels, burn),
 		})
 	}
 	return &AccountsSnapshot{

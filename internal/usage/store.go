@@ -4,7 +4,9 @@
 // Implements spec 04§2.1 (on-disk format + legacy handling), 04§2.5 (UsageStore
 // methods: entries/claim/reserve/record/set_poll_plan/clear_dead_token), 04§2.6
 // (_failure_backoff_s), plus the Go-side DropReading (DESIGN A29: doctor drops a
-// reading taken with another account's token). Writes go through atomicfile (04§7.2: mkstemp → replace
+// reading taken with another account's token) and the Go-side retryAfterUntil
+// row key (DESIGN A31: the server's Retry-After window of a 429, which a
+// forced reserve honours). Writes go through atomicfile (04§7.2: mkstemp → replace
 // → chmod 0600/0700 on non-Windows); reads are lock-free (atomic replaces).
 // LastGood is persisted verbatim as a map (Amendment A1).
 package usage
@@ -167,6 +169,7 @@ func (s *Store) Entries(ids map[string]Identity) map[string]UsageEntry {
 			History:             parseHistory(m["history"]),
 			Tier:                stringOf(m["tier"]),
 			Burns:               burns,
+			RetryAfterUntil:     numPtr(m["retryAfterUntil"]),
 		}
 	}
 	return out
@@ -223,10 +226,13 @@ func (s *Store) Reserve(nums []string, ids map[string]Identity, respectPlans boo
 }
 
 // ReserveForced is Reserve for a fetch the user asked for by name: it ignores
-// the poll plan, the serve TTL and the failure backoff, all of which exist to
-// pace unattended polling, and keeps only the two refusals that still hold — a
-// dead refresh token, which cannot fetch at all, and a live claim (claimedAt
-// within ClaimTTLS), whose fetch is still in flight. lastAttemptAt cannot serve
+// the poll plan, the serve TTL and cswap's own failure backoff, all of which
+// exist to pace unattended polling, and keeps only the refusals that still
+// hold — a dead refresh token, which cannot fetch at all; a live claim
+// (claimedAt within ClaimTTLS), whose fetch is still in flight; and the
+// server's Retry-After window of a 429 (DESIGN A31), which the usage endpoint
+// set, not cswap, and which a request inside it would only extend. The part of
+// backoffUntil beyond that window is cswap's pacing and is ignored. lastAttemptAt cannot serve
 // here: Record stamps it when a fetch lands too, so it would refuse a refresh
 // for ten seconds after every fetch, including one that just failed. A claim
 // from a cswap that predates claimedAt is invisible to this check, so a forced
@@ -305,14 +311,25 @@ func (s *Store) Record(outcomes map[string]FetchRecord, ids map[string]Identity)
 			row["lastError"] = nil
 			row["backoffUntil"] = nil
 			row["authDeadStrikes"] = 0 // a success proves the token is alive
+			delete(row, "retryAfterUntil")
 		} else {
 			failures := intOf(row["consecutiveFailures"]) + 1
 			row["consecutiveFailures"] = failures
 			row["lastError"] = rec.Error
-			if rec.Error == "http-429" {
+			if rec.Error == RateLimitError {
 				// Kept across later successes: the planner floors the cadence
 				// while a 429 is recent.
 				row["last429At"] = now
+			}
+			// The server's own window, which a forced refresh honours (DESIGN
+			// A31). backoffUntil below is at least this long and often longer;
+			// it cannot stand in, because the forced path ignores cswap's pacing.
+			// A 429 without a Retry-After, Retry-After 0 and every other error
+			// name no window. NaN fails > 0; +Inf caps at RetryAfterFloorCapS.
+			if rec.Error == RateLimitError && rec.RetryAfterS != nil && *rec.RetryAfterS > 0 {
+				row["retryAfterUntil"] = now + math.Min(*rec.RetryAfterS, RetryAfterFloorCapS)
+			} else {
+				delete(row, "retryAfterUntil")
 			}
 			row["backoffUntil"] = now + failureBackoffS(failures, rec.RetryAfterS)
 			if permanentAuthErrors[rec.Error] {
@@ -341,8 +358,9 @@ func (s *Store) SetPollPlan(plans map[string]PollPlan, ids map[string]Identity) 
 
 // ClearDeadToken resets slots whose credential was just replaced (an add, an
 // add-token, an import): it lifts the dead-token quarantine and the failure
-// state (04§2.5), and it also drops the poll plan, the backoff and any claim,
-// so the slot is due at once. Without that, a reading parked at 100% until a
+// state (04§2.5), and it also drops the poll plan, the backoff, any claim and
+// the server's Retry-After window (a new token has its own request budget,
+// DESIGN A31), so the slot is due at once. Without that, a reading parked at 100% until a
 // reset days away keeps the slot from being polled with its new credential.
 //
 // The last good reading, its fetchedAt and the 429 history stay. Refresh-in-
@@ -359,7 +377,7 @@ func (s *Store) ClearDeadToken(nums []string, ids map[string]Identity) error {
 		row["authDeadStrikes"] = 0
 		row["consecutiveFailures"] = 0
 		row["lastError"] = nil
-		for _, key := range []string{"backoffUntil", "nextPollAt", "pollIntervalS", "lastAttemptAt", "claimedAt"} {
+		for _, key := range []string{"backoffUntil", "nextPollAt", "pollIntervalS", "lastAttemptAt", "claimedAt", "retryAfterUntil"} {
 			delete(row, key)
 		}
 	})
@@ -421,12 +439,17 @@ func rowEligible(row map[string]any, now float64, respectPlans bool) bool {
 	return pollDue || stale
 }
 
-// rowEligibleForced is ReserveForced's rule: not token-dead and no live claim.
+// rowEligibleForced is ReserveForced's rule: not token-dead, no live claim, and
+// not inside the server's Retry-After window of a 429 (DESIGN A31).
 func rowEligibleForced(row map[string]any, now float64) bool {
 	if intOf(row["authDeadStrikes"]) >= AuthDeadStrikes {
 		return false
 	}
 	if ca := numPtr(row["claimedAt"]); ca != nil && (now-*ca) < ClaimTTLS {
+		return false
+	}
+	lastError, _ := row["lastError"].(string)
+	if _, waiting := retryAfterRemaining(lastError, numPtr(row["retryAfterUntil"]), now); waiting {
 		return false
 	}
 	return true

@@ -111,7 +111,29 @@ limiting windows (for example `5h`, `7d`, or a per-model name such as
 `Fable 5`) — when a relevant rate-limit window is at or over its limit.
 Accounts registered from an API key show `API key (no quota)`. `--token-status` adds an OAuth token expiry line per account.
 When usage cannot be fetched the row reads `usage unavailable (<reason>)` where
-`<reason>` is the last fetch error (for example `http-429`, `http-401`).
+`<reason>` is the last fetch error (for example `http-401`, `network`).
+
+A fetch the usage endpoint refused with `http-429` is not reported as a
+failure. The endpoint limits requests per token, and every client of the token
+shares that limit, so the running Claude Code sessions usually exhaust it for
+the active account. Such a row reads `rate-limited by your running sessions`
+on the active account and `rate-limited by the usage endpoint` on any other.
+Two clauses may follow:
+
+- `estimated ~62%`: the active account only, when the auto-switch engine can
+  project the last reading forward at a burn rate cswap measured. This is the
+  same projection `cswap auto` decides on (see the reads that fail with
+  `http-429` under `cswap auto`). It is absent for an account that reports a
+  5-hour window, for a reading already at its limit, and when no rate has
+  been measured.
+- `retry in 3m`: the wait the usage endpoint asked for (its Retry-After),
+  rounded up to whole minutes, while that wait lasts. In the TUI a refresh
+  fetches the account once the wait has passed. cswap's own next unattended
+  attempt follows its failure backoff, which can be longer, so running
+  `cswap list` again after that time may still show the row rate-limited,
+  without the clause.
+
+The last reading, if there is one, is printed under the note with its age.
 
 Two states come from `cswap doctor`'s ownership checks:
 
@@ -238,6 +260,7 @@ Present only when applicable (additive, schemaVersion 1):
 | `usageAgeSeconds` | number | Emitted with `usageFetchedAt`. |
 | `setAside` | object | The account is set aside. The object is the roster's verdict verbatim: `reason` (`foreign-token`), `ownerEmail`, `ownerOrg` (the token owner's organization UUID), `fingerprint` (the credential fingerprint the verdict was reached on, never a token), `at` (when it was written) and `via` (`profile`). |
 | `loginExpiresAt` | string (ISO-8601 UTC) | The login's hard expiry is known (see Login expiry above). Second precision, `Z` suffix. The active row's value comes from the live login. Present whether or not `usage` is. Absent on an inactive set-aside row, whose stored credential is another account's. |
+| `usageRateLimited` | `true` | The usage endpoint refused the account's most recent recorded fetch with `http-429` (the row reads rate-limited in the human list). Present whatever `usageStatus` says: `ok` while the last reading is still trusted, `unavailable` after. It says why the reading is old; it carries no retry time and no estimate. |
 
 The `usageStatus` enumeration:
 
@@ -274,16 +297,16 @@ are human strings recomputed at serialization time.
 $ cswap list
 Accounts:
   1: alice@example.com [personal] (active)
-     usage unavailable (http-429)
+     rate-limited by your running sessions · retry in 3m
 
   2: dev (bob@example.com) [personal]
-     usage unavailable (http-429)
+     rate-limited by the usage endpoint
 
   3: key@example.com [personal]
      API key (no quota)
 
   5: carol@example.com [personal] (disabled)
-     usage unavailable (http-429)
+     rate-limited by the usage endpoint
 ```
 
 ### See also
@@ -352,7 +375,7 @@ unmanaged live account), `email`, `organizationName`, `organizationUuid`,
 `isOrganization`, `managed` (bool), `usageStatus` (same enum as `list`), and
 `usage` (object or `null`). The same additive keys `list` emits per row —
 `alias`, `atLimit`, `limitingWindows`, `usageFetchedAt`, `usageAgeSeconds`,
-`loginExpiresAt` — appear here under the same conditions. `loginExpiresAt` is
+`loginExpiresAt`, `usageRateLimited` — appear here under the same conditions. `loginExpiresAt` is
 the live login's expiry; it is omitted when that is unknown, even if the
 account's stored copy records one. The active account never reads
 `set_aside` or `shared_token`: those values are only put on inactive rows.
@@ -368,7 +391,7 @@ error envelope on stdout under `--json`.
 $ cswap status
 Status: Account-1 (alice@example.com [personal])
   Total managed accounts: 4
-  usage unavailable (http-429)
+  rate-limited by your running sessions · retry in 3m
 ```
 
 ```
@@ -382,6 +405,7 @@ $ cswap status --json
     "organizationName": "",
     "organizationUuid": "",
     "usage": null,
+    "usageRateLimited": true,
     "usageStatus": "unavailable"
   },
   "schemaVersion": 1,
@@ -2745,7 +2769,17 @@ still not fetched:
 - one with nothing to fetch with: a dead refresh token, no stored credentials,
   or an API key;
 - the active account while its access token has expired and Claude Code or a
-  live session is running, because only that owner may refresh it.
+  live session is running, because only that owner may refresh it;
+- one the usage endpoint told to wait: its last fetch was refused with
+  `http-429` and a Retry-After that has not yet passed. Its row says `retry in
+  Xm`, which is the endpoint's wait, not cswap's own backoff (that one is
+  bypassed). After that time a refresh fetches it. A 429 that named no wait,
+  or `Retry-After: 0`, and every other failure stay refreshable. The toast
+  says so instead of promising a fetch: `<name> is rate-limited · retry in
+  3m`, or for refresh all `Refreshing usage for all accounts… (skipping
+  <name>: retry in 3m)`, `(skipping k rate-limited accounts)`, or `Every
+  account is rate-limited · retry in Xm`. In the "Refresh usage…" submenu
+  such an account's row carries `(rate-limited · retry in 3m)`.
 
 A refresh pressed while a poll is running starts as soon as that poll
 finishes. `f` still works as refresh
@@ -3656,7 +3690,7 @@ payload carries `"schemaVersion": 1`.
   event, one per line.
 - **Additive rule.** Under schemaVersion 1 the schema only grows: optional keys
   (`alias`, `disabled`, `atLimit`, `limitingWindows`, `usageFetchedAt`,
-  `usageAgeSeconds`, `setAside`, `loginExpiresAt`, and the window sub-keys
+  `usageAgeSeconds`, `setAside`, `loginExpiresAt`, `usageRateLimited`, and the window sub-keys
   `resetsAt`, `countdown`, `clock`)
   are present only when they apply and omitted otherwise; no existing key
   changes type or meaning. Consumers must ignore unknown keys and, for `auto`,
@@ -3732,6 +3766,14 @@ payload carries `"schemaVersion": 1`.
     at-limit marker that folds in the per-model weekly windows configured by
     `autoswitch.model`. The additive `--json` fields `atLimit` and
     `limitingWindows` are present only when an account is at limit.
+  - A usage fetch refused with `http-429` reads rate-limited, not `usage
+    unavailable (http-429)`, in `cswap list`, `cswap status` and the TUI; the
+    active account's row carries the auto-switch engine's estimate. The
+    additive `--json` key `usageRateLimited` is Go-only. The TUI's refresh
+    keys wait out the usage endpoint's Retry-After instead of fetching inside
+    it. cswap records that wait in a `retryAfterUntil` key of
+    `cache/usage.json` rows, which claude-swap (Python) ignores and does not
+    clear.
 
 ## NOTES
 

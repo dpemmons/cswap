@@ -14,6 +14,8 @@ import (
 	"math"
 	"strings"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"git.dpemmons.com/dpemmons/cswap/internal/reporting"
 )
 
@@ -217,8 +219,17 @@ func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float6
 		return t
 	}
 
+	// A rate-limited row (DESIGN A31) says so first, then shows its last
+	// reading as usual; with no reading the note stands alone.
+	if acc.RateLimit != nil {
+		t.addPlain("\n    ")
+		t.addText(rateLimitLine(acc, width, now))
+	}
 	rows := usageRows(acc.Usage.LastGood, now)
 	if len(rows) == 0 {
+		if acc.RateLimit != nil {
+			return t
+		}
 		t.addPlain("\n    ")
 		t.addFg("usage unavailable", colMuted)
 		if acc.Usage.LastError != "" {
@@ -250,6 +261,30 @@ func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float6
 		t.addPlain("\n    ")
 		pct := r.Pct
 		t.addText(usageBar(padRight(r.Label, labelWidth), &pct, suffix, barWidth, stale, threshold))
+	}
+	return t
+}
+
+// rateLimitLine is a rate-limited card's note (DESIGN A31): reporting's
+// wording (RateLimit.Note), the full head when the indented line fits width
+// columns and the short "rate-limited" head otherwise, muted, with the
+// estimate's figure in its severity colour. The retry clause counts the
+// server's Retry-After window at now (AccountSnapshot.RetryWait). Display
+// width, not bytes, decides the fit: the note's "·" is two bytes.
+func rateLimitLine(acc reporting.AccountSnapshot, width int, now float64) richText {
+	rl := *acc.RateLimit
+	left, waiting := acc.RetryWait(now)
+	short := 4+lipgloss.Width(rl.Note(left, waiting, false)) > width
+	var t richText
+	t.addFg(rl.Head(short), colMuted)
+	if rl.Estimate != nil {
+		est := reporting.EstimateText(*rl.Estimate)
+		const lead = "estimated ~"
+		t.addFg(" · "+lead, colMuted)
+		t.addFg(strings.TrimPrefix(est, lead), severityColorF(*rl.Estimate))
+	}
+	if waiting {
+		t.addFg(" · "+reporting.RetryIn(left), colMuted)
 	}
 	return t
 }

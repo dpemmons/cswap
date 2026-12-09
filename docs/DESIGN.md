@@ -55,7 +55,9 @@ credstore        usage        oauth      sessprofile  procdetect  mappings   fil
 ```
 
 Settings sits beside `usage` (depends `paths`, `atomicfile`, `cerr`,
-`logging`); `cache` (TTL JSON) is a small file inside `usage`.
+`logging`); `cache` (TTL JSON) is a small file inside `usage`. `ratelimit`
+(A31) sits beside them too: it depends on `oauth`, `usage` and `settings`, and
+`reporting` and `autoswitch` import it.
 
 ### What each package owns
 
@@ -76,6 +78,7 @@ Settings sits beside `usage` (depends `paths`, `atomicfile`, `cerr`,
 | `credstore` | `Store` interface + `FileKeychainStore`: active OAuth/managed-key read/write, backup `.enc`/Keychain routing, usability cache (None/T/F + 60s monotonic cooldown + sticky pin), `.prev`, unclaimed stash, `looks_like_api_key`, `approved_form`. (03§5, 01§3) |
 | `oauth` | Network client (`Client` interface + HTTP impl + fake): refresh/profile/usage, normalization (`build_usage_result`), classification tokens, `relevant_windows`, `account_headroom`, fingerprint, reset formatting. Owns the normalized `Usage` type. (04§1) |
 | `usage` | `UsageStore` (schema v2, identity-guarded, lock protocol), `UsageEntry`/`FetchRecord`, poll policy (`plan_after_fetch`, backoff, due-candidate), TTL `cache`. (04§2–4) |
+| `ratelimit` | The rate-limit projection the auto-switch engine decides on and `list`/`status`/the TUI show on the active account's rate-limited row (`Projection`, `BurnOpts`). (A26, A28, A31) |
 | `settings` | `settings.json` store, `SETTING_SPECS`, `AutoSwitchSettings` (frozen value), clamp, `config set/get/unset`, `merged_with_cli`, `parse_model_names`. (08§8, 05§2) |
 | `sessprofile` | Session-profile leaf: dir naming (`slugify_email`, `session_dir_for`), NFC keychain service hashing, invalidation/stale-marker/delete. (06§1.5, breaks store↔session cycle) |
 | `procdetect` | Read Claude Code `sessions/*.json` + `ide/*.lock`, `is_pid_alive` (POSIX `kill 0`, Windows `OpenProcess`). (06§4) |
@@ -3221,7 +3224,8 @@ remaining options, such as a plan badge read from `planDisplayName`.
 
 *A28 replaces this hold's 3h age cap and its threshold-minus-15 condition
 with a burn-rate projection. The 429-only and no-5h-window conditions, the
-slow cadence and the escalation skip stand.*
+slow cadence and the escalation skip stand. A31 moves the projection to
+`internal/ratelimit` and shows a 429-starved account as rate-limited.*
 
 Measured on asus-01 on 2026-11-23 (cswap 0.1.10): Account-24's usage fetches
 answered `http-429` ("per-token usage budget reached") for an hour while
@@ -3257,6 +3261,9 @@ whose list names them. The age-cap test and the `near threshold` case went
 with the cap and the margin.
 
 ## A27. Forced refresh, config-dir logins, and stale readings after an add (Go-side deviation from Python)
+
+*A31 narrows the forced bypass by one refusal: the server's Retry-After
+window of a 429.*
 
 Measured on dpemmons-m1studio on 2026-11-27 (cswap 0.1.10). Nine accounts were
 re-added with `CLAUDE_CONFIG_DIR=<tmp> claude` → `/login` →
@@ -3373,6 +3380,9 @@ alone leaves `TestCollect_ForcedSkipsDeadToken` green.
 
 ## A28. The rate-limit hold projects a measured burn rate (Go-side deviation from Python)
 
+*A31 moves `rateLimitedProjection` to `internal/ratelimit` (as `Projection`)
+and shows its figure on the active account's rate-limited row.*
+
 Measured on asus-01 on 2026-11-27 (cswap 0.1.11). Slot 11 read 73% weekly at
 21:45. Every later usage fetch answered `http-429` until 01:54. Claude Code
 sessions logged "You've hit your weekly limit" from 23:45:39, and the reset
@@ -3382,7 +3392,7 @@ sessions burned the 27 remaining points in two hours, about 13.5% an hour. A
 weekly window can move far in a few hours after all.
 
 The hold now decides on a projection (`usage.Project`), wired in by
-`autoswitch.rateLimitedProjection`. No rate is assumed: every rate it uses is
+`autoswitch.rateLimitedProjection` (since A31 `ratelimit.Projection`). No rate is assumed: every rate it uses is
 one cswap measured.
 
 - **History.** Each successful `Record` keeps a compact sample in the row's
@@ -4743,3 +4753,262 @@ isolated copies, every test named in this section reddened by at least one,
 and none of the probes not listed above as redundant stayed green. A plant
 writing a slot backup before a refused round's return stayed green on macOS
 before `storeBytes` folded in the fake Keychain and reddens after.
+
+---
+
+## A31. Rate-limited usage reads: shown as such, and a refresh that waits for the server (Go-side deviation from Python)
+
+The lead's reading of the asus-01 log on 2026-12-08 (not re-measured here):
+since November, 2,417 of the log's 2,419 `http-429`s hit the active account,
+or the one just switched away from. Each 429 carried a Retry-After of 3 to
+300 seconds. Idle accounts almost never got one, and there was no per-machine
+burst. The usage endpoint enforces a per-token request budget, and every
+client of the token shares it (A26). On the active account the running Claude
+Code sessions spend that budget, and cswap's polls of that account then fail
+for hours.
+
+Two things were wrong with how cswap handled this.
+
+- **The row looked like a failure.** The TUI card showed dimmed bars and an
+  age, or `usage unavailable · http-429` when there was no reading. `cswap
+  list` showed `usage unavailable (http-429)` or the bars with no hint of the
+  429. The reading was not broken. It was the best measurement available, and
+  for the active account the engine was already projecting it forward (A28).
+- **`r` spent a request the server had refused.** A27's forced refresh ignored
+  the failure backoff. Pressing `r` sent one more request on the active token
+  inside the window the server had named, and that request was almost certain
+  to be refused.
+
+### The shared projection
+
+`autoswitch.rateLimitedProjection` and `burnOpts` move, unchanged, to the new
+substrate package `internal/ratelimit` as `Projection` and `BurnOpts`. That
+lets `reporting` show the engine's own estimate. The first clause is now
+written `!entry.RateLimited()`, which is the same test as `Sentinel != "" ||
+LastError != "http-429"` by De Morgan's law. The engine keeps `rateNote`,
+`projectedHeadroom` and `maxProjectedPct`. The move does not go into `usage`,
+because `usage` cannot import `oauth` and its map-based mirrors of
+`relevantWindows`/`accountHeadroom` differ from `oauth`'s on NaN/Inf pct and
+on empty scoped names. It does not go into `reporting` either, because
+`autoswitch` must not import `reporting`. The autoswitch rate-limit tests are
+unmodified and serve as the identity pin.
+
+### Display
+
+`usage.UsageEntry.RateLimited()` is true when the latest **recorded** fetch
+was a 429 and no sentinel overrides it. Sentinel records are never recorded,
+and every success and `ClearDeadToken` clear `lastError`.
+`reporting.AccountSnapshot.RateLimit` (`*reporting.RateLimit{BySessions,
+Estimate}`) is derived once per snapshot, following the A18 pattern:
+
+- `BySessions` is `IsActive`. No process is scanned.
+- `Estimate` is `ratelimit.Projection(...).Pct` for the active account only.
+  Projection's inputs are the engine's: the hosted engine's pinned models
+  (`resolvePollInputs`) and the burn options from the settings file. The
+  figure is the raw projection. It is clamped to [0, 100] for printing, and
+  it is neither `projectedHeadroom`'s 99.9 cap nor the engine's inside-trust
+  "only ever raise" rule. It can sit below the last reading when a window
+  reset fell inside the blind stretch. An inactive account gets no estimate,
+  because the projection's machine-wide rates describe the default login's
+  load, which an idle account is not carrying.
+
+The wording comes from one owner (`RateLimit.Note`, `Head`, `EstimateText`,
+`RetryIn`):
+
+| Case | Note |
+|---|---|
+| Active, projection, window ahead | `rate-limited by your running sessions · estimated ~62% · retry in 3m` |
+| Active, no projection, window ahead | `rate-limited by your running sessions · retry in 3m` |
+| Active, window elapsed or none | `rate-limited by your running sessions · estimated ~62%` / `rate-limited by your running sessions` |
+| Inactive, window ahead | `rate-limited by the usage endpoint · retry in 3m` |
+| Inactive, window elapsed or none | `rate-limited by the usage endpoint` |
+| Short form (TUI card too narrow) | the head becomes `rate-limited`; the other clauses stay |
+
+`retry in Xm` is the wait the usage endpoint asked for, rounded up to whole
+minutes with a minimum of `1m`, and it is dropped once the wait has passed.
+In the TUI, `r` fetches once that wait is over. cswap's own next unattended
+attempt follows its failure backoff, which can be longer, so re-running
+`cswap list` after X minutes may still show the row rate-limited, without the
+clause. No surface shows a countdown for cswap's backoff.
+
+The surfaces that changed:
+
+- **TUI account card** (`accountCardText`): this is the active card on the
+  dashboard and auto screens, and every card on the switch screen and the
+  watch page. The note goes on the line after the header, and the bars follow
+  as before. With no reading, the note stands alone. The width ladder measures
+  display width with `lipgloss.Width`, not bytes, because `·` is two bytes.
+- **`cswap list` and `cswap status` (human)**: `accountUsageLines` prints the
+  note first, dimmed like a sentinel note, and then the last reading's tree
+  with its usual `· 2h ago`. A non-429 failure still reads `usage unavailable
+  (<err>)`. `usageEntryLines` is unchanged.
+- **Refresh submenu**: a row inside the server's window gets `(rate-limited ·
+  retry in 3m)`. Only `refreshEntries` adds this; the `stateNotes` shared with
+  the remove and disable lists do not.
+
+The surfaces that did not change: the monitor's mini rows and window table
+for inactive accounts, and the Next best candidates panel. Idle accounts
+almost never get a 429, and the switch and watch cards already show the note.
+The note also shows inside the trust hour. The state is the same there, and
+only trust differs.
+
+### JSON
+
+`list --json` rows and the `status --json` `active` object gain one optional
+key, `usageRateLimited: true`, present exactly when `entry.RateLimited()`,
+whatever `usageStatus` says. `usageStatus` and `usage` are unchanged. There is
+no retry-time key: the server's window is not when a later `cswap list --json`
+would fetch, a script cannot force a fetch, and schemaVersion 1 keys are
+permanent. There is no estimate key, because an estimate is not a measurement.
+The name follows the `usageStatus`/`usageFetchedAt` family. A bare
+`rateLimited` would read as "this account hit its quota", next to `atLimit`
+and the credential's `rateLimitTier`.
+
+### Forced refresh
+
+A forced reserve (`rowEligibleForced`) now refuses a slot inside the server's
+Retry-After window of a 429, on top of the dead token and the live claim. It
+still ignores the poll plan, the serve TTL and cswap's own failure backoff,
+including any part of `backoffUntil` beyond the server's window. A27 exists to
+override cswap's pacing, not the server's. The unforced `rowEligible` is
+unchanged, because its `backoffUntil` already lasts at least the server's
+window.
+
+The window is persisted as a new optional row key, `retryAfterUntil` (epoch
+seconds), owned by `Record`. A failure with `Error == "http-429"`,
+`RetryAfterS != nil` and `*RetryAfterS > 0` writes `now + min(RetryAfterS,
+RetryAfterFloorCapS)`, with the cap at 900s. Every other outcome deletes the
+key. NaN fails the `> 0` test, and +Inf is capped. `ClearDeadToken` deletes the
+key too, because a new credential is a new token with its own budget.
+`failureBackoffS` and `backoffUntil` are untouched.
+
+One rule reads the window, `usage.retryAfterRemaining`: it is active iff
+`lastError == "http-429"` and `0 < until − now ≤ RetryAfterFloorCapS`. The
+store's row check, `UsageEntry.RetryWait`, `AccountSnapshot.RetryWait`, the
+note's retry clause, the toasts and the submenu note all go through it. The
+`lastError` guard makes a window left behind by a writer that does not know
+the key inert. The upper bound makes inert a window `Record` cannot have
+written at this clock: a clock stepped back, or a hand-edited or corrupt file.
+Both fail open, toward a forcible slot.
+
+A 429 with no Retry-After, or with an HTTP-date one (`parseRetryAfter` returns
+nil for those), names no window and stays forcible. So does `Retry-After: 0`,
+and so does any non-429 failure, even one with a Retry-After.
+
+### Compatibility
+
+`usage.SchemaVersion` stays 2, because a bump would make Python read the whole
+file as empty. Adding a row key is safe by the reasoning in spec 04§2.5:
+Python builds `UsageEntry` field by field, so unknown keys are ignored, and
+mutates rows in place under `_mutate`, so unknown keys survive. This was not
+measured against a live claude-swap. Go already relies on the same behaviour
+for `claimedAt` (A27) and for `history`, `tier` and `burnLog` (A28).
+`lastGood` is untouched, so A1's round-trip is unaffected.
+
+### TUI keys
+
+The TUI words the window, and the store decides. `refreshAccount` and
+`refreshAll` queue every account they did before, windowed or not. The
+snapshot can be seconds old, a window lifted since it was taken must not cost
+the user a refresh, and a refused forced reserve costs nothing. The snapshot's
+`RetryWait` chooses the toast only:
+
+- one account: `<name> is rate-limited · retry in 3m`;
+- all accounts, none windowed: `Refreshing usage for all accounts…`
+  (unchanged);
+- one windowed: `Refreshing usage for all accounts… (skipping <name>: retry
+  in 3m)`;
+- k > 1 windowed: `Refreshing usage for all accounts… (skipping k
+  rate-limited accounts)`;
+- every account windowed: `<name> is rate-limited · retry in 3m` when there is
+  one account, else `Every account is rate-limited · retry in Xm`, with X the
+  soonest window.
+
+### Limitations (recorded, not fixed)
+
+- A token rotated outside cswap keeps the old window for at most 900s. That
+  covers Claude Code refreshing the active login and an in-session `/login` to
+  the same account. Only `ClearDeadToken` (add, add-token, import, adopt,
+  login) lifts it early.
+- Python writers and pre-A31 Go writers neither clear nor renew the key. The
+  `lastError` guard makes a stale window inert after their success, other
+  failure or `clear_dead_token`. Their 429 writes no window of its own, but it
+  does not clear one a Go writer left: an older Go-written window with time
+  remaining is honoured again, for at most 900s from the Go 429 that set it.
+  Otherwise the slot is forcible after their 429, as it was before A31.
+- `BySessions` is `IsActive`. An active account with no session running still
+  reads "by your running sessions". The account just switched away from, and
+  an inactive account pinned by `cswap run`, read "by the usage endpoint". Both
+  heads are true of the endpoint's behaviour. Only the attribution is a
+  heuristic, and the 2,417-of-2,419 measurement backs it.
+- The engine projects on its own tick's entry and models, and the TUI on the
+  snapshot's, so the figures can differ by a few tenths. A `cswap auto --model
+  X` in another process is not visible to `list`, which reads settings.
+
+Out of scope and unchanged: `cswap auto`'s log line and JSONL (`usage unknown
+(http-429)`, `fetchErrors`), the engine's `active-rate-limited` event text,
+the monitor's mini rows, and the existing NaN path in `failureBackoffS`.
+
+### Pins
+
+No agent ran the suites for this section. Each line below states the intended
+mutation and the test that must redden. The redden itself is the lead's to
+record.
+
+- the window write, or its 900s cap, dropped from `Record`:
+  `TestRecordKeepsServerRetryWindow`;
+- the delete on success, the write widened to any error with a Retry-After,
+  or `> 0` relaxed to `>= 0`: the subtests of
+  `TestRecordDropsServerRetryWindow`;
+- the forced row check removed, replaced by a `backoffUntil` test, or made
+  non-strict at the window's end: `TestReserveForcedHonorsServerRetryWindow`
+  and `TestCollect_ForcedSkipsServerRetryWindow`;
+- the `lastError` guard dropped: `TestReserveForcedIgnoresAWindowWithoutA429`;
+- the plausibility bound dropped: `TestReserveForcedIgnoresAnImplausibleWindow`;
+- `retryAfterUntil` dropped from `ClearDeadToken`'s delete list:
+  `TestClearDeadTokenDropsServerRetryWindow`;
+- `Entries` not reading the key, or `RateLimited` or `RetryWait` ignoring the
+  sentinel: `TestEntryRateLimitState`;
+- `Projection`'s first clause narrowed to the `lastError` test:
+  `TestProjectionExclusions`; its 5h exclusion or its at-limit guard dropped:
+  `TestProjectionExclusions` and the unmodified autoswitch rate-limit tests;
+  `* 3600` dropped from `BurnOpts`:
+  `TestBurnOptsFromSettings`;
+- the estimate given to an inactive account, or `BySessions` set
+  unconditionally: `TestRateLimitOf`;
+- `RetryIn` flooring, or the retry clause printed outside the window:
+  `TestRateLimitNoteWording`;
+- `accountUsageLines` falling back to `usageEntryLines`:
+  `TestAccountUsageLines_RateLimitedNoteThenBars`; `renderAccounts` passing
+  `false` for the active row: `TestRenderAccounts_RateLimitedRows`;
+  `renderStatus` keeping `usageEntryLines`: `TestRenderStatus_RateLimited`;
+- `usageRateLimited` emitted unconditionally, omitted, or `usageStatus`
+  changed: `TestRateLimitFields`, `TestAccountRowRateLimitedKeys`,
+  `TestBuildListPayload_RateLimitedKeys`,
+  `TestBuildStatusPayload_RateLimitedKeys`;
+- the snapshot field left unset: `TestSnapshotCarriesRateLimit`;
+- the card's note skipped, its bars dropped, the old `usage unavailable` branch
+  kept first, the full head forced at any width, or `BySessions` ignored:
+  `TestAccountCardRateLimitedActive`, `TestAccountCardRateLimitedNoReading`,
+  `TestAccountCardRateLimitedShortForm`, `TestAccountCardRateLimitedInactive`;
+- the toast branch dropped, the queue gated in the TUI, a refresh-all variant
+  reworded, or the toast chosen on `RateLimit != nil` instead of the window:
+  `TestRefreshKeySwitchScreenNotesServerRetryWindow`,
+  `TestRefreshAllNotesServerRetryWindow`,
+  `TestRefreshKeyForcesOnceTheServerWindowEnds`;
+- the submenu note dropped: `TestRefreshMenuNotesServerRetryWindow`.
+
+One pair is redundant by design. `ClearDeadToken`'s deletion of
+`retryAfterUntil` and the `lastError` guard each make a re-added slot's old
+window inert, so removing one alone leaves a forced reserve after a re-add
+winning. `TestClearDeadTokenDropsServerRetryWindow` therefore pins the deletion
+on the raw row, and `TestReserveForcedIgnoresAWindowWithoutA429` pins the
+guard.
+
+Measured on 2026-12-08, at the tree committed with this section: 45
+mutation probes, one edit each applied in isolated copies, all red. Every test
+named in this section reddened by at least one, and the 5h and at-limit plants
+in `internal/ratelimit` also reddened the unmodified autoswitch package. The
+full suite passed on Linux; on macOS the only failures were the
+environment-dependent ones `main` already has (paths, sessprofile, store,
+testutil).

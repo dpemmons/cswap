@@ -62,25 +62,34 @@ func usageEntryLines(entry usage.UsageEntry) []string {
 		return out
 	}
 	if entry.LastGood != nil {
-		lines := formatUsageLines(entry.LastGood)
-		if len(lines) > 0 && entry.AgeS != nil && *entry.AgeS > usageAgeNoteS && entry.FetchedAt != nil {
-			lines[len(lines)-1] += " · " + printer.FormatAge(int64(*entry.FetchedAt*1000))
-		}
-		out := make([]string, len(lines))
-		for j, line := range lines {
-			glyph := "├"
-			if j == len(lines)-1 {
-				glyph = "└"
-			}
-			out[j] = printer.Dimmed(glyph) + " " + printer.Muted(line)
-		}
-		return out
+		return readingLines(entry)
 	}
 	detail := "usage unavailable"
 	if entry.LastError != "" {
 		detail += " (" + entry.LastError + ")"
 	}
 	return []string{printer.Dimmed(detail)}
+}
+
+// readingLines renders an entry's last good reading as the ├/└ tree, the last
+// line age-annotated once older than usageAgeNoteS; nil without a reading.
+func readingLines(entry usage.UsageEntry) []string {
+	if entry.LastGood == nil {
+		return nil
+	}
+	lines := formatUsageLines(entry.LastGood)
+	if len(lines) > 0 && entry.AgeS != nil && *entry.AgeS > usageAgeNoteS && entry.FetchedAt != nil {
+		lines[len(lines)-1] += " · " + printer.FormatAge(int64(*entry.FetchedAt*1000))
+	}
+	out := make([]string, len(lines))
+	for j, line := range lines {
+		glyph := "├"
+		if j == len(lines)-1 {
+			glyph = "└"
+		}
+		out[j] = printer.Dimmed(glyph) + " " + printer.Muted(line)
+	}
+	return out
 }
 
 // lastSeenNote renders "last seen 53% used · 12m ago" from an entry's last-good

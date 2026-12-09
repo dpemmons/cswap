@@ -178,3 +178,39 @@ func TestUsageEntryMethods(t *testing.T) {
 		t.Error("claim 15s ago should not count as claimed")
 	}
 }
+
+// U6: Entries surfaces retryAfterUntil; RateLimited is "the latest recorded
+// fetch was a 429 and no sentinel overrides it"; RetryWait is strict at the
+// window's end (DESIGN A31).
+func TestEntryRateLimitState(t *testing.T) {
+	ids := map[string]Identity{"1": {Email: "a@x.com"}}
+	dir := t.TempDir()
+	writeUsageFile(t, dir, `{"schemaVersion":2,"accounts":{"1":{"email":"a@x.com","organizationUuid":"","lastError":"http-429","retryAfterUntil":1170}}}`)
+	e := NewStore(dir, fakeAt(1000)).Entries(ids)["1"]
+	if e.RetryAfterUntil == nil || *e.RetryAfterUntil != 1170 {
+		t.Fatalf("RetryAfterUntil = %v, want 1170", e.RetryAfterUntil)
+	}
+	if !e.RateLimited() {
+		t.Error("a 429 entry is not RateLimited")
+	}
+	if left, ok := e.RetryWait(1000); !ok || left != 170 {
+		t.Errorf("RetryWait(1000) = %v, %v; want 170, true", left, ok)
+	}
+	if _, ok := e.RetryWait(1170); ok {
+		t.Error("RetryWait at the window's end must be false (strict)")
+	}
+	if WithSentinel(e, "token expired").RateLimited() {
+		t.Error("a sentinel overlay must override RateLimited")
+	}
+	if _, ok := WithSentinel(e, "token expired").RetryWait(1000); ok {
+		t.Error("a sentinel overlay must override RetryWait")
+	}
+	other := e
+	other.LastError = "http-500"
+	if other.RateLimited() {
+		t.Error("http-500 is not RateLimited")
+	}
+	if _, ok := other.RetryWait(1000); ok {
+		t.Error("a window beside http-500 must be inert")
+	}
+}

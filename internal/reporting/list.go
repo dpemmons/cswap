@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	"git.dpemmons.com/dpemmons/cswap/internal/clock"
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
 	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
 	"git.dpemmons.com/dpemmons/cswap/internal/printer"
@@ -89,6 +90,8 @@ func buildListPayload(s *store.Store, infos []AccountInfo, entries map[string]us
 				LimitingWindows: limiting,
 				SetAside:        setAsideJSON(info.SetAside),
 				LoginExpiresAt:  info.LoginExpiresAt(),
+				// DESIGN A31: the latest recorded fetch was a 429.
+				UsageRateLimited: entry.RateLimited(),
 			},
 		))
 	}
@@ -133,12 +136,15 @@ func setAsideJSON(a *store.SetAside) map[string]any {
 // renderAccounts prints the human account list to w (spec 02§11). Rows carry the
 // alias-first label, the org tag, and active/disabled/set-aside markers, then the
 // yellow login-expiry marker (DESIGN A30, warn window from LoginWarnDays); usage lines are
-// indented 5 spaces; duplicate/lockstep warnings follow (unclaimed credentials
+// indented 5 spaces, a rate-limited row's note first (DESIGN A31: "by your
+// running sessions" and the engine's estimate on the active row); duplicate/lockstep warnings follow (unclaimed credentials
 // are deliberately not shown); then the running-instances block.
 func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries map[string]usage.UsageEntry, showTokenStatus bool) {
 	data, _ := s.ReadSequence()
 	models := configuredModels(s)
 	now, warnDays := s.Clk.Now(), LoginWarnDays()
+	rlModels, burn := rateLimitInputs(s)
+	nowS := clock.Seconds(s.Clk)
 	fmt.Fprintln(w, printer.Bolded("Accounts:"))
 	for i, info := range infos {
 		num := strconv.Itoa(info.Number)
@@ -164,7 +170,8 @@ func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries ma
 			markers += " " + mk
 		}
 		fmt.Fprintf(w, "  %s: %s %s%s\n", num, label, printer.Muted("["+tag+"]"), markers)
-		for _, line := range usageEntryLines(entries[num]) {
+		rl := rateLimitOf(entries[num], info.IsActive, rlModels, burn)
+		for _, line := range accountUsageLines(entries[num], rl, nowS) {
 			fmt.Fprintf(w, "     %s\n", line)
 		}
 		if showTokenStatus {

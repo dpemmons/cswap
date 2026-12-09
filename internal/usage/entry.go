@@ -56,6 +56,11 @@ type UsageEntry struct {
 	// machine-wide burn log, oldest first, shared by every entry of a read.
 	Tier  string
 	Burns []BurnRecord
+	// RetryAfterUntil is the end (epoch s) of the server's Retry-After window
+	// named by the most recent recorded fetch, when that fetch answered
+	// http-429 with a Retry-After > 0 (capped at RetryAfterFloorCapS); nil when
+	// none (DESIGN A31). Read it through RetryWait, which applies the guards.
+	RetryAfterUntil *float64
 }
 
 // Fresh reports whether lastGood is younger than ttl (04§2.4). Callers pass
@@ -67,6 +72,51 @@ func (e UsageEntry) Fresh(now, ttl float64) bool {
 // InBackoff reports whether the entry is inside its failure backoff window.
 func (e UsageEntry) InBackoff(now float64) bool {
 	return e.BackoffUntil != nil && now < *e.BackoffUntil
+}
+
+// RateLimited reports whether the usage endpoint refused the most recent
+// recorded fetch with http-429 and no sentinel state overrides the entry
+// (DESIGN A31). Sentinel records are never recorded, and every success and
+// ClearDeadToken clear LastError, so this is "the latest recorded fetch was a
+// 429".
+func (e UsageEntry) RateLimited() bool {
+	return e.Sentinel == "" && e.LastError == RateLimitError
+}
+
+// RetryWait returns the seconds left in the server's Retry-After window of
+// the latest recorded fetch at now; ok is false outside it (DESIGN A31). It is
+// the only reader of RetryAfterUntil: the forced reserve, the retry clause and
+// the TUI's refresh toasts all go through the same rule. A sentinel overlay
+// overrides the window, as it does RateLimited: a sentinel slot is never
+// fetched, so a retry time would promise a read that never comes. The store's
+// row form (rowEligibleForced) carries no overlay and is unaffected.
+func (e UsageEntry) RetryWait(now float64) (float64, bool) {
+	if e.Sentinel != "" {
+		return 0, false
+	}
+	return retryAfterRemaining(e.LastError, e.RetryAfterUntil, now)
+}
+
+// retryAfterRemaining is the one rule for the server's Retry-After window,
+// shared by UsageEntry.RetryWait and the store's row form (rowEligibleForced).
+// The window is active iff the latest recorded fetch was a 429
+// (lastError == RateLimitError) and 0 < until-now <= RetryAfterFloorCapS.
+//
+// The lastError guard makes a window left behind by a writer that does not
+// know the key inert: claude-swap (Python) and pre-A31 cswap set lastError on
+// a success, another failure or clear_dead_token, but never clear
+// retryAfterUntil. The upper bound makes a window that Record cannot have
+// written at this clock (wall clock stepped back, a hand-edited or corrupt
+// file) inert too; both fail open, toward a forcible slot (DESIGN A27).
+func retryAfterRemaining(lastError string, until *float64, now float64) (float64, bool) {
+	if lastError != RateLimitError || until == nil {
+		return 0, false
+	}
+	left := *until - now
+	if !(left > 0 && left <= RetryAfterFloorCapS) {
+		return 0, false
+	}
+	return left, true
 }
 
 // Claimed reports whether a collector stamped this entry within CLAIM_TTL_S (a

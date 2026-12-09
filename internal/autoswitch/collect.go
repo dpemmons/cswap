@@ -12,6 +12,7 @@ package autoswitch
 
 import (
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
+	"git.dpemmons.com/dpemmons/cswap/internal/ratelimit"
 	"git.dpemmons.com/dpemmons/cswap/internal/usage"
 )
 
@@ -69,7 +70,7 @@ func (e *Engine) collectScheduledUsage(current string, quarantined map[string]bo
 	// engine holds and needs no fresh candidate readings — fetching every
 	// candidate each tick is the burst the hold exists to avoid — and near it a
 	// switch is coming, so candidates are refreshed for it.
-	if proj, ok := rateLimitedProjection(entries[current], e.models, burn); ok {
+	if proj, ok := ratelimit.Projection(entries[current], e.models, burn); ok {
 		if ph := projectedHeadroom(proj.Pct); activeHeadroom == nil || *ph < *activeHeadroom {
 			activeHeadroom = ph
 		}

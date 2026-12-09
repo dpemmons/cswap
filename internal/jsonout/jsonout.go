@@ -2,7 +2,7 @@
 //
 // Implements spec 08§9 (json_output.py) and 02§10. Field naming is camelCase;
 // optional keys (alias, disabled, setAside, freshness fields, resetsAt,
-// countdown/clock) are omitted when unset. The CLI does the single
+// countdown/clock, loginExpiresAt, usageRateLimited) are omitted when unset. The CLI does the single
 // json.MarshalIndent; helpers only build maps.
 //
 // The countdown/clock recomputation that Python does via oauth.fresh_reset_strings
@@ -172,6 +172,21 @@ func AtLimitFields(atLimit bool, limitingWindows []string) map[string]any {
 	}
 }
 
+// RateLimitFields returns the additive usageRateLimited field to merge into a
+// list row or the status active-account object (DESIGN A31): present, as true,
+// only when the usage endpoint refused the account's most recent recorded fetch
+// with http-429, and OMITTED otherwise (schemaVersion 1 is additive). It says
+// why the reading is old, whatever usageStatus says; usageStatus and usage are
+// untouched. No retry time and no estimate are emitted: the server's window is
+// not when a later unattended read would fetch, and an estimate is not a
+// measurement.
+func RateLimitFields(rateLimited bool) map[string]any {
+	if !rateLimited {
+		return map[string]any{}
+	}
+	return map[string]any{"usageRateLimited": true}
+}
+
 // AccountRef is a minimal account reference used for switch from/to. number may
 // be nil (unmanaged live account).
 func AccountRef(number *int, email string) map[string]any {
@@ -249,12 +264,17 @@ type RowOpts struct {
 	// LoginExpiresAt is the login's hard expiry (DESIGN A30), nil when unknown;
 	// it becomes the optional loginExpiresAt key (LoginExpiryFields).
 	LoginExpiresAt *time.Time
+	// UsageRateLimited marks a row whose latest recorded fetch the usage
+	// endpoint refused with http-429 (DESIGN A31); it becomes the optional
+	// usageRateLimited key (RateLimitFields).
+	UsageRateLimited bool
 }
 
 // AccountRow builds the account row map. alias is present only when non-empty;
 // disabled only when true; setAside only when the slot is set aside; freshness
 // fields only alongside a non-null usage; loginExpiresAt only when the login's
-// hard expiry is known (DESIGN A30).
+// hard expiry is known (DESIGN A30); usageRateLimited only when the latest
+// recorded fetch was a 429 (DESIGN A31).
 func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEntry any, opts RowOpts) map[string]any {
 	status, usage := UsageFields(usageEntry)
 	row := map[string]any{
@@ -289,6 +309,9 @@ func AccountRow(number int, email, orgName, orgUUID string, active bool, usageEn
 		}
 	}
 	for k, v := range LoginExpiryFields(opts.LoginExpiresAt) {
+		row[k] = v
+	}
+	for k, v := range RateLimitFields(opts.UsageRateLimited) {
 		row[k] = v
 	}
 	return row

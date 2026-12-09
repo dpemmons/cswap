@@ -38,7 +38,9 @@ func (sw *Switcher) AccountsSnapshot(fetch map[string]bool) *reporting.AccountsS
 
 // AccountsSnapshotForced delegates to reporting.SnapshotForced: a snapshot
 // after fetching the accounts in force regardless of their poll plan, serve TTL
-// or backoff (DESIGN A27). The tui.Facade pins it for the refresh actions.
+// or cswap's own backoff (DESIGN A27), except a slot inside the server's
+// Retry-After window of a 429 (A31). The tui.Facade pins it for the refresh
+// actions.
 func (sw *Switcher) AccountsSnapshotForced(fetch, force map[string]bool) *reporting.AccountsSnapshot {
 	return reporting.SnapshotForced(sw.Store, fetch, force)
 }

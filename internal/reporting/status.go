@@ -6,7 +6,8 @@
 // (_active_account_usage), so freshness/backoff/claim gating and the shared
 // cache/usage.json behave identically. The JSON payload carries the decision-
 // grade projection: stale beyond STALE_OK_S reports unavailable, not "ok" with
-// old numbers. Both forms also report the active login's hard expiry (DESIGN
+// old numbers. A rate-limited active account (DESIGN A31) prints its note
+// above the bars and carries the optional usageRateLimited key. Both forms also report the active login's hard expiry (DESIGN
 // A30): the optional loginExpiresAt key, and a dim line in the human view.
 package reporting
 
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 
+	"git.dpemmons.com/dpemmons/cswap/internal/clock"
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
 	"git.dpemmons.com/dpemmons/cswap/internal/printer"
 	"git.dpemmons.com/dpemmons/cswap/internal/store"
@@ -89,6 +91,9 @@ func buildStatusPayload(s *store.Store) map[string]any {
 	for k, v := range jsonout.LoginExpiryFields(info.LoginExpiresAt()) {
 		active[k] = v
 	}
+	for k, v := range jsonout.RateLimitFields(entry.RateLimited()) {
+		active[k] = v
+	}
 	return map[string]any{
 		"schemaVersion":        jsonout.SchemaVersion,
 		"active":               active,
@@ -140,7 +145,9 @@ func renderStatus(w io.Writer, s *store.Store) {
 	if mk := loginExpiryMarker(info.LoginExpiresAt(), s.Clk.Now(), LoginWarnDays()); mk != "" {
 		fmt.Fprintf(w, "  %s\n", printer.Dimmed(statusLoginLine(mk)))
 	}
-	for _, line := range usageEntryLines(entry) {
+	rlModels, burn := rateLimitInputs(s)
+	rl := rateLimitOf(entry, true, rlModels, burn)
+	for _, line := range accountUsageLines(entry, rl, clock.Seconds(s.Clk)) {
 		fmt.Fprintf(w, "  %s\n", line)
 	}
 }

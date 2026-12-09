@@ -152,16 +152,16 @@ $ cswap switch
 Switched to Account-2 (bob@example.com)
 Accounts:
   1: alice@example.com [personal]
-     usage unavailable (http-429)
+     rate-limited by the usage endpoint · retry in 3m
 
   2: dev (bob@example.com) [personal] (active)
-     usage unavailable (http-429)
+     rate-limited by your running sessions
 
   3: key@example.com [personal]
      API key (no quota)
 
   5: carol@example.com [personal] (disabled)
-     usage unavailable (http-429)
+     rate-limited by the usage endpoint
 
 New account is active on your next message — no restart needed.
 ```
@@ -199,16 +199,16 @@ restart, keyed to where the credential write landed:
 $ cswap list
 Accounts:
   1: alice@example.com [personal] (active)
-     usage unavailable (http-429)
+     rate-limited by your running sessions · retry in 3m
 
   2: dev (bob@example.com) [personal]
-     usage unavailable (http-429)
+     rate-limited by the usage endpoint
 
   3: key@example.com [personal]
      API key (no quota)
 
   5: carol@example.com [personal] (disabled)
-     usage unavailable (http-429)
+     rate-limited by the usage endpoint
 ```
 
 Markers, per line:
@@ -237,6 +237,19 @@ it shows the 5-hour and 7-day percentages and reset times; `usage unavailable
 (http-NNN)` reports a failed fetch and its HTTP status; `API key (no quota)`
 marks an account authenticated by API key, which has no measured quota.
 
+A fetch the usage endpoint refused with `http-429` is not a failure. The
+endpoint limits requests per token, and the running Claude Code sessions share
+that limit, so it is usually the active account that runs out. The row reads
+`rate-limited by your running sessions` on the active account and
+`rate-limited by the usage endpoint` on another. On the active account
+`estimated ~62%` follows when cswap can project the last reading forward at a
+burn rate it measured, the same estimate `cswap auto` decides on. `retry in
+3m` follows while the endpoint's requested wait lasts. The last reading, if
+any, stays under the note with its age. In the TUI, `r` does not refetch an
+account inside that wait. Refreshing one account says `<name> is rate-limited
+· retry in 3m` instead; refreshing all says which accounts it skipped, as in
+`Refreshing usage for all accounts… (skipping <name>: retry in 3m)`.
+
 Add `--token-status` for each OAuth account's token expiry and refresh state,
 and its login's hard expiry when that is known:
 
@@ -244,7 +257,7 @@ and its login's hard expiry when that is known:
 $ cswap list --token-status
 Accounts:
   1: alice@example.com [personal] (active)
-     usage unavailable (http-429)
+     rate-limited by your running sessions · retry in 3m
      • oauth: fresh, refresh token yes, expires 14:05 in 3h 12m, login expires Jan 6 10:11 in 29d 23h
   ...
 ```

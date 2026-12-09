@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/filelock"
+	"git.dpemmons.com/dpemmons/cswap/internal/ratelimit"
 	"git.dpemmons.com/dpemmons/cswap/internal/settings"
 	"git.dpemmons.com/dpemmons/cswap/internal/usage"
 )
@@ -70,7 +71,7 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 	currentEmail := e.sw.AccountEmail(cur)
 	activeRef := refOf(cur, currentEmail)
 
-	burn := burnOpts(s)
+	burn := ratelimit.BurnOpts(s)
 	entries, usageMap, headroom := e.collectScheduledUsage(cur, quarantined, s.Threshold, burn)
 
 	fetchErrors := map[string]string{}
@@ -110,7 +111,7 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 	// an hour old: decide on its projection when that is higher (DESIGN A28).
 	projectedNote := ""
 	if activeHeadroom != nil {
-		if proj, ok := rateLimitedProjection(entries[cur], e.models, burn); ok {
+		if proj, ok := ratelimit.Projection(entries[cur], e.models, burn); ok {
 			// Only ever raise utilization: the capped projection must not
 			// lower a reading it is meant to update.
 			if ph := projectedHeadroom(proj.Pct); *ph < *activeHeadroom {
@@ -169,7 +170,7 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 		// (threshold, hysteresis, cooldown), so the unhealthy count keeps
 		// running underneath: if no candidate qualifies, the ungated failover
 		// still comes after UnhealthyTicks, as for any unreadable account.
-		if proj, ok := rateLimitedProjection(entries[cur], e.models, burn); ok {
+		if proj, ok := ratelimit.Projection(entries[cur], e.models, burn); ok {
 			lastPct := 100.0 - *accountHeadroom(entries[cur].LastGood, e.models)
 			if proj.Pct < s.Threshold {
 				e.unhealthyTicks = 0

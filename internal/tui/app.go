@@ -13,6 +13,7 @@ package tui
 import (
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -666,7 +667,10 @@ func (m *Model) slotOccupant(slot *int) string {
 // says (DESIGN A27, replacing 09§2.8's action_refresh_full, which was paced
 // like any other pass and so could not refresh a parked account). Accounts
 // with nothing to fetch with — a dead token, no credentials — keep their
-// sentinel.
+// sentinel, and the store does not fetch an account inside the server's
+// Retry-After window of a 429 (DESIGN A31). Every account is still queued:
+// the snapshot is seconds old, and a window lifted since must not cost the
+// user the refresh; the snapshot only chooses the toast (refreshAllToast).
 func (m *Model) refreshAll() tea.Cmd {
 	accounts := m.accounts()
 	if len(accounts) == 0 {
@@ -676,17 +680,62 @@ func (m *Model) refreshAll() tea.Cmd {
 	for _, acc := range accounts {
 		nums = append(nums, acc.Number)
 	}
-	return tea.Batch(m.requestForced(nums), m.notify("Refreshing usage for all accounts…", "", ""))
+	return tea.Batch(m.requestForced(nums), m.notify(refreshAllToast(accounts, m.nowSeconds()), "", ""))
 }
 
-// refreshAccount fetches one account's usage now (DESIGN A27).
+// refreshAccount fetches one account's usage now (DESIGN A27). An account
+// inside the server's Retry-After window is still queued — the store decides
+// (DESIGN A31) — but the toast says when to retry instead of promising a fetch.
 func (m *Model) refreshAccount(number string) tea.Cmd {
 	acc := m.accountByNumber(number)
 	if acc == nil {
 		return m.vanishedToast(number)
 	}
-	return tea.Batch(m.requestForced([]string{number}),
-		m.notify("Refreshing usage for "+accountName(*acc)+"…", "", ""))
+	msg := "Refreshing usage for " + accountName(*acc) + "…"
+	if left, waiting := acc.RetryWait(m.nowSeconds()); waiting {
+		msg = rateLimitedToast(*acc, left)
+	}
+	return tea.Batch(m.requestForced([]string{number}), m.notify(msg, "", ""))
+}
+
+// rateLimitedToast is the refresh toast for one account inside the server's
+// Retry-After window, left seconds from its end (DESIGN A31).
+func rateLimitedToast(acc reporting.AccountSnapshot, left float64) string {
+	return accountName(acc) + " is rate-limited · " + reporting.RetryIn(left)
+}
+
+// refreshAllToast words the refresh-all toast from the snapshot at now
+// (DESIGN A31): the plain promise when no account is inside a server
+// Retry-After window; the one or k accounts the store will skip otherwise;
+// and, when every account is waiting, the soonest retry.
+func refreshAllToast(accounts []reporting.AccountSnapshot, now float64) string {
+	const base = "Refreshing usage for all accounts…"
+	type wait struct {
+		acc  reporting.AccountSnapshot
+		left float64
+	}
+	var waiting []wait
+	for _, acc := range accounts {
+		if left, ok := acc.RetryWait(now); ok {
+			waiting = append(waiting, wait{acc, left})
+		}
+	}
+	switch {
+	case len(waiting) == 0:
+		return base
+	case len(waiting) == len(accounts) && len(waiting) == 1:
+		return rateLimitedToast(waiting[0].acc, waiting[0].left)
+	case len(waiting) == len(accounts):
+		soonest := waiting[0].left
+		for _, w := range waiting[1:] {
+			soonest = math.Min(soonest, w.left)
+		}
+		return "Every account is rate-limited · " + reporting.RetryIn(soonest)
+	case len(waiting) == 1:
+		return base + " (skipping " + accountName(waiting[0].acc) + ": " + reporting.RetryIn(waiting[0].left) + ")"
+	default:
+		return fmt.Sprintf("%s (skipping %d rate-limited accounts)", base, len(waiting))
+	}
 }
 
 // openAuto pushes the Auto screen unless it is already the top (09§2.8).

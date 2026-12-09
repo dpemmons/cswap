@@ -22,8 +22,9 @@ import (
 type Facade interface {
 	AccountsSnapshot(fetch map[string]bool) *reporting.AccountsSnapshot
 	// AccountsSnapshotForced fetches the accounts in force whatever their poll
-	// plan, serve TTL or backoff, collects the rest under fetch exactly as
-	// AccountsSnapshot would, then snapshots (DESIGN A27: the refresh keys).
+	// plan, serve TTL or cswap's own backoff — but not inside the server's
+	// Retry-After window of a 429 (A31) — collects the rest under fetch exactly
+	// as AccountsSnapshot would, then snapshots (DESIGN A27: the refresh keys).
 	AccountsSnapshotForced(fetch, force map[string]bool) *reporting.AccountsSnapshot
 	SwitchTo(id string, jsonOut bool) (map[string]any, error)
 	Switch(strategy *string, jsonOut bool, models []string, modelSrc *string) (map[string]any, error)

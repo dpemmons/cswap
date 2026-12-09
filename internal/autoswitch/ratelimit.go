@@ -1,7 +1,9 @@
 // The rate-limit projection: while the usage endpoint answers 429 for the
 // active account, its usage is projected forward from the last good reading
 // at the rate the account has been burning, and the engine holds or switches
-// on that projection.
+// on that projection. The projection itself is ratelimit.Projection (moved
+// there by DESIGN A31 so reporting can show the same figure); the engine-only
+// helpers stay here.
 //
 // Go-side extension (DESIGN A26, reworked by A28). The usage endpoint enforces
 // a per-token request budget that every client of the token shares, so an
@@ -19,40 +21,8 @@ package autoswitch
 import (
 	"fmt"
 
-	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
-	"git.dpemmons.com/dpemmons/cswap/internal/settings"
 	"git.dpemmons.com/dpemmons/cswap/internal/usage"
 )
-
-// rateLimitedProjection projects entry's binding pct to now when its usage is
-// stale only because the endpoint is rate-limiting the token: the most recent
-// fetch failed with http-429, there is no sentinel state, and the last good
-// reading has no 5h window (a 5h window can exhaust within the hour, so an
-// account that reports one keeps Python's failover) and is not already at its
-// limit (a measured 100% needs no estimate, and the 99.9 cap below would
-// otherwise turn its at-limit switch into a gated proactive one). ok is false
-// otherwise.
-// The projection is usage.Project: per window, its pct plus its measured burn
-// rate times the reading's age, the largest of those; no measured rate for a
-// window means no projection.
-func rateLimitedProjection(entry usage.UsageEntry, models []string, opts usage.BurnOpts) (usage.Projection, bool) {
-	if entry.Sentinel != "" || entry.LastError != "http-429" || entry.LastGood == nil || entry.AgeS == nil {
-		return usage.Projection{}, false
-	}
-	u := oauth.NewUsage(entry.LastGood)
-	if u == nil || u.FiveHour != nil {
-		return usage.Projection{}, false
-	}
-	if h := oauth.AccountHeadroom(u, models); h == nil || *h <= 0 {
-		return usage.Projection{}, false
-	}
-	return usage.Project(entry, models, opts)
-}
-
-// burnOpts is the projection's configuration from the tick's settings.
-func burnOpts(s settings.AutoSwitchSettings) usage.BurnOpts {
-	return usage.BurnOpts{Percentile: s.BurnPercentile, HistoryS: s.BurnHistoryHours * 3600}
-}
 
 // rateNote describes a projection's rate for an event detail, e.g. "13.5%/h
 // on 7d, this machine's most recent rate".

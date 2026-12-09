@@ -53,8 +53,10 @@ func CollectUsageEntries(s *store.Store, infos []AccountInfo, fetch map[string]b
 
 // collectUsageEntries is CollectUsageEntries with a force set: the accounts the
 // user asked to refresh by name. They are reserved with usage.ReserveForced, so
-// a fresh reading, a parked poll plan or a failure backoff does not stop them;
-// every other account follows fetch exactly as before. Sentinel slots (dead
+// a fresh reading, a parked poll plan or cswap's own failure backoff does not
+// stop them — but the server's Retry-After window of a 429 does (DESIGN A31):
+// the store refuses that reserve, and the slot keeps its last reading. Every
+// other account follows fetch exactly as before. Sentinel slots (dead
 // token, no credentials, an owned expired token, an API key, an inactive login
 // past its hard expiry) are never fetched, forced or not: there is nothing a
 // fetch could learn — and an inactive

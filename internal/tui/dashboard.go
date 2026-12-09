@@ -143,14 +143,21 @@ func (d *dashboardScreen) removeEntries(m *Model) []menuEntry {
 // refreshEntries is the Refresh submenu (DESIGN A27): every account at once, then
 // one row per account, keyed off the live snapshot on every rebuild like the
 // other per-account frames. Each row is a fetch made now, whatever the store's
-// pacing says.
+// pacing says — except inside the server's Retry-After window of a 429
+// (DESIGN A31), which the row notes as "(rate-limited · retry in 3m)". The
+// note is added here only, not in the stateNotes the other lists share.
 func (d *dashboardScreen) refreshEntries(m *Model) []menuEntry {
 	entries := []menuEntry{{label: "All accounts", actionID: "refresh-all"}}
+	now := m.nowSeconds()
 	for _, acc := range m.accounts() {
+		notes := stateNotes(acc, now)
+		if left, waiting := acc.RetryWait(now); waiting {
+			notes = append(notes, menuNote{"   (rate-limited · " + reporting.RetryIn(left) + ")", segStyle{Fg: colMuted}})
+		}
 		entries = append(entries, menuEntry{
 			label:    fmt.Sprintf("%s  %s  [%s]", acc.Number, accountName(acc), acc.DisplayTag()),
 			actionID: "refresh:" + acc.Number,
-			notes:    stateNotes(acc, m.nowSeconds()),
+			notes:    notes,
 		})
 	}
 	return append(entries, backEntry)

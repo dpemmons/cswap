@@ -31,6 +31,11 @@ const (
 	AuthDeadStrikes = 1
 )
 
+// RateLimitError is the fetch error the usage endpoint's per-token request
+// budget produces (http-429). Record keeps the server's Retry-After window for
+// it (DESIGN A31).
+const RateLimitError = "http-429"
+
 // permanentAuthErrors are the fetch errors that prove the stored credential is
 // permanently unusable and advance the dead-token strike count (04§2.2:
 // PERMANENT_AUTH_ERRORS).
