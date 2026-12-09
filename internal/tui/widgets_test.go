@@ -612,13 +612,16 @@ func monitorSeg(t *testing.T, rt richText, text string) seg {
 // not a blank row where figures would be — in the warning color, except that an
 // API-key slot is MUTED: it has no quota by design and is not a fault to flag.
 func TestMonitorSentinelRowSaysWhy(t *testing.T) {
-	relogin, apiKey := sentinelLabel(jsonout.UsageReloginRequired), sentinelLabel(apiKeySentinel)
+	// The re-login row's note is its widest rung (DESIGN A32): the width leaves
+	// it the same 40-column margin the account-agnostic note used to get.
+	reloginAcc := reporting.AccountSnapshot{Number: "3", Email: "relogin@x.com", Switchable: true, RotationEligible: true,
+		Usage: usage.UsageEntry{Sentinel: jsonout.UsageReloginRequired}}
+	relogin, apiKey := sentinelLadder(reloginAcc)[0], sentinelLabel(apiKeySentinel)
 	snap := &reporting.AccountsSnapshot{
 		ActiveNumber: "",
 		Accounts: []reporting.AccountSnapshot{
 			monitorAcct("2", "windows@x.com", windows(10, 20)),
-			{Number: "3", Email: "relogin@x.com", Switchable: true, RotationEligible: true,
-				Usage: usage.UsageEntry{Sentinel: jsonout.UsageReloginRequired}},
+			reloginAcc,
 			{Number: "4", Email: "apikey@x.com", Switchable: true, RotationEligible: true,
 				Usage: usage.UsageEntry{Sentinel: apiKeySentinel}},
 		},

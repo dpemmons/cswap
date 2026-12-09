@@ -58,7 +58,7 @@ func TestSetAsideSentinelHasNoLastSeen(t *testing.T) {
 		},
 	}
 	got := accountCardText(acc, 120, nil, 0).plain()
-	if !strings.Contains(got, sentinelLabel(jsonout.UsageSetAside)) {
+	if !strings.Contains(got, sentinelLadder(acc)[0]) {
 		t.Errorf("card does not state the set-aside sentinel: %q", got)
 	}
 	if strings.Contains(got, "last seen") {

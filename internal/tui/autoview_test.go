@@ -1156,8 +1156,10 @@ func assertTruncation(t *testing.T, what, got, whole string, width int) {
 // TestCandidatesPanelNeverWrapsAtAnyWidth fixes the never-wrap contract for EVERY
 // row shape, not just the readable usage rows: a quarantined, sentinel or
 // usage-unknown row carries a label that, with its row's other cells, fills
-// most terminals (the re-login sentinel's label alone is 71 columns) and must be
-// fitted like any other row.
+// most terminals and must be fitted like any other row. The widest is slot 4's
+// re-login note: sentinelLadder's first rung is 93 columns (DESIGN A32), so the
+// per-row layout holds it whole only from 6 + 27 + 2 + 93 = 128, and the sweep
+// runs to 130 to pass that width.
 //
 // Measured on the RENDERED panel, line by line, with all four shapes present at
 // once: a row whose leading newline sits inside a styled segment pads the line

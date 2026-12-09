@@ -4276,7 +4276,9 @@ The `relogin_required` note now reads `re-login needed — login expired or
 refresh token dead; run: cswap login`, in both copies (`reporting/render.go`,
 `tui/data.go`), which must stay identical. It is 71 columns; it was 82. It names
 the bare command, because the note does not know the slot and the row may be
-the active account. The first word, `re-login`, is kept, so the TUI's reason
+the active account. (Superseded on every surface that knows the row by A32:
+the rendered notes name the slot, or Claude Code's /login on the active
+account; this map is now only the account-agnostic base.) The first word, `re-login`, is kept, so the TUI's reason
 floor is unchanged. The auto-switch quarantine event's recovery hint now reads
 `Run 'cswap login <n>' to recover.` A quarantined slot is a switch candidate,
 so it is never the active account.
@@ -5012,3 +5014,108 @@ in `internal/ratelimit` also reddened the unmodified autoswitch package. The
 full suite passed on Linux; on macOS the only failures were the
 environment-dependent ones `main` already has (paths, sessprofile, store,
 testutil).
+
+---
+
+## A32. Renewal hints on the needs-login notes (Go-side extension)
+
+**What it is.** The usage note of every state `cswap login` fixes now names
+the command that fixes it, for the row it is drawn on. The states are
+`cswap login`'s own needs-login sentinels: `relogin_required`,
+`no_credentials`, `set_aside` and `shared_token`. Verified against the
+command, not assumed: `reporting.NeedsLogin` lists all four, and
+`NeedsLoginRow.Loginable` (`!IsActive`) is the only gate the menu applies;
+`login.preflight` refuses only an API-key record, the live account and a
+duplicated identity; and a refresh in place lifts a set-aside verdict and
+replaces a shared token with the new login's own.
+
+**The rule** (`reporting/loginhint.go`, one table and one function both
+surfaces call). `SentinelParts` splits each hinted note into its state and its
+cause. `SentinelRenewal(sentinel, active, kind)` is:
+
+- `RenewalCswapLogin` on an inactive slot. The command takes the slot number,
+  the `SLOT` form of `cswap login [SLOT|EMAIL|ALIAS]` (`resolveTarget`).
+- `RenewalClaudeCode` on the active account, for `relogin_required` and
+  `no_credentials` only: cswap login refuses it, so the route is Claude Code's
+  `/login`, then `cswap add`, in the status view's words
+  (`ClaudeCodeRenewal`, now shared with `statusLoginLine`). Set-aside and
+  shared-token are inactive-only sentinels; if one ever sat on the active row
+  it would get no hint, never a command cswap login refuses.
+- `RenewalNone` for an API-key record (cswap login signs in OAuth accounts
+  only), and for every other sentinel.
+- On Windows `login.Run` refuses every `cswap login`, so an inactive slot
+  falls through to the active rule: `RenewalClaudeCode` for re-login-needed
+  and no-credentials, `RenewalNone` for set-aside and shared-token
+  (`renewalPlatform`, a test seam).
+
+Known gap, shared with the needs-login menu: `login.preflight` also refuses an
+inactive slot whose identity another slot duplicates, and the hint does not
+know about duplicates, so such a slot is told to run a command that refuses
+it. Duplicated identities are themselves a fault `cswap doctor` reports; the
+refusal names the fix.
+
+**`cswap list` and `cswap status`** (`sentinelNoteFor`, via `noteSlot`
+threaded through `accountUsageLines` and `usageEntryLines`) keep the old order,
+cause then hint: `re-login needed — login expired or refresh token dead; run:
+cswap login 18`; on the active account `…; renew with /login in Claude Code,
+then cswap add`. No "in another terminal": these commands return their
+terminal. A caller with no row (`noteSlot{}`) gets the unchanged base note.
+JSON output is unchanged.
+
+**The TUI** (`tui/data.go` `sentinelLadder`) puts the hint FIRST and the cause
+in parentheses, and renders a ladder, widest first:
+
+    re-login needed — run cswap login 18 in another terminal (login expired or refresh token dead)
+    re-login needed — run cswap login 18 in another terminal
+    re-login needed — run cswap login 18
+
+The active account gets `re-login needed — /login in Claude Code, then cswap
+add (…)` and the same without the cause. Hint-first is forced, not chosen: the
+lead's decision was to keep the set-aside and shared-token explanations and
+append the clause, but a narrow row must shed the cause before the command,
+and `TestSpanMonotonicity` requires a wider terminal only ever to extend a span
+message. Both hold only if every rung is a prefix of the one above it.
+
+Every layout picks the widest rung that fits beside the row's WHOLE identity
+(`fitLadder`), and only the narrowest rung is ever cut or narrows the identity:
+the card (`accountCardText`), the monitor's mini line (`miniAccountPriced`),
+the panel's label row (`candidateLadderRowPriced`), and the shared table's
+span row (`tableRow.spanAlts`, chosen in `tableLine` against
+`min(own label, shared label)`). The span floor is unchanged, because every
+rung starts with the state word. The table's choice is never narrower than
+the per-row layout's at the same width (its budget is at least theirs), so
+`TestTableStatesNoLessOfAMessageThanThePerRowLayout` and the release bar are
+unaffected. The base map `sentinelNotes` in each package is unchanged and
+still identical; the comment claiming the rendered notes are identical was
+corrected. Event log text, toasts and the needs-login menu are unchanged.
+
+**Pins.** Each edit below reddens the test after it:
+
+- `reporting/loginhint.go`: the slot number dropped from `run: cswap login`:
+  `TestSentinelNoteFor_NamesTheRenewal`; the set-aside cause shortened:
+  `TestHintedSentinelParts_MatchTheBaseNotes`; the `!active` rule ignoring
+  Windows: `TestWindowsSlotGetsClaudeCodeRenewal`; the no-credentials key
+  swapped for another sentinel: `TestNoCredentialsHintNamesSlot`; the
+  set-aside key swapped: `TestSetAsideAndSharedTokenHintNamesSlot`; the
+  `api_key` exclusion dropped: `TestAPIKeySlotGetsNoLoginHint`;
+- `reporting/list.go`, the row's `noteSlot` built without `num`:
+  `TestRenderAccounts_ReloginHintNamesSlot`; without `active`:
+  `TestRenderAccounts_ActiveRowGetsClaudeCodeRenewal`;
+  `reporting/status.go` without `active: true`:
+  `TestRenderStatus_ActiveSentinelGetsClaudeCodeRenewal`;
+- `tui/data.go`: the slot number dropped from the command, or the "in another
+  terminal" rung dropped: `TestReloginHintNamesSlotInAnotherTerminal`; the rule
+  called with `active` false: `TestActiveAccountNeverSuggestsCswapLogin`;
+- `fitLadder` bypassed (the widest rung always drawn) in the card, the table
+  span, the per-row panel and the mini line:
+  `TestReloginHintNarrowCardShedsCauseFirst`,
+  `TestReloginHintNarrowSpanKeepsIdentityAndCommand`,
+  `TestReloginHintNarrowPanelRowKeepsEmailAndCommand`,
+  `TestReloginHintNarrowMiniLineKeepsCommand`.
+
+`TestSetAsideSentinelHasNoLastSeen` and `TestSharedTokenSentinelHasNoLastSeen`
+were re-baselined to the hinted note (`sentinelLadder(acc)[0]`).
+
+Measured on 2026-12-09, at the tree committed with this section: 16 mutation
+probes, one edit each applied in isolated copies, all red; every test named
+above reddened by at least one.

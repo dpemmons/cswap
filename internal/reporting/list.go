@@ -171,7 +171,9 @@ func renderAccounts(w io.Writer, s *store.Store, infos []AccountInfo, entries ma
 		}
 		fmt.Fprintf(w, "  %s: %s %s%s\n", num, label, printer.Muted("["+tag+"]"), markers)
 		rl := rateLimitOf(entries[num], info.IsActive, rlModels, burn)
-		for _, line := range accountUsageLines(entries[num], rl, nowS) {
+		rec, _ := recordFor(data, num)
+		slot := noteSlot{num: num, active: info.IsActive, kind: recStr(rec, "kind")}
+		for _, line := range accountUsageLines(entries[num], rl, nowS, slot) {
 			fmt.Fprintf(w, "     %s\n", line)
 		}
 		if showTokenStatus {

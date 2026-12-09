@@ -147,7 +147,8 @@ func renderStatus(w io.Writer, s *store.Store) {
 	}
 	rlModels, burn := rateLimitInputs(s)
 	rl := rateLimitOf(entry, true, rlModels, burn)
-	for _, line := range accountUsageLines(entry, rl, clock.Seconds(s.Clk)) {
+	slot := noteSlot{num: accountNum, active: true, kind: recStr(rec, "kind")}
+	for _, line := range accountUsageLines(entry, rl, clock.Seconds(s.Clk), slot) {
 		fmt.Fprintf(w, "  %s\n", line)
 	}
 }
@@ -155,7 +156,7 @@ func renderStatus(w io.Writer, s *store.Store) {
 // statusLoginLine is the status view's login-expiry line: the shared marker,
 // capitalised, plus the renewal route for the active account (DESIGN A30).
 func statusLoginLine(marker string) string {
-	return "L" + strings.TrimPrefix(marker, "l") + " — renew with /login in Claude Code, then cswap add"
+	return "L" + strings.TrimPrefix(marker, "l") + " — " + ClaudeCodeRenewal
 }
 
 // activeAccountUsage builds a single-account info row for the active slot and

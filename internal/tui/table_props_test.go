@@ -876,7 +876,9 @@ func TestSpanRowAlwaysStatesItsReason(t *testing.T) {
 				t.Fatalf("%s: row %s states %q, want at least %q of %q\n%s",
 					tr.where(), row.Slot, got, stub, row.Span, tr.dump())
 			}
-			assertTruncation(t, "span row "+row.Slot, got, row.Span, width)
+			// A sentinel's narrower wordings (DESIGN A32): one rung whole, or a cut
+			// of the narrowest.
+			assertLadderTruncation(t, "span row "+row.Slot, got, append([]string{row.Span}, row.spanAlts...), width)
 		}
 	})
 	if spans == 0 || tokens == 0 {

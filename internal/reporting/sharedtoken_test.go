@@ -194,11 +194,11 @@ func TestUsageEntryLines_SharedTokenHasNoLastSeen(t *testing.T) {
 		LastGood:  map[string]any{"five_hour": map[string]any{"pct": 53.0}},
 		FetchedAt: &fetched, AgeS: &age,
 	}
-	if lines := usageEntryLines(entry); len(lines) != 1 {
+	if lines := usageEntryLines(entry, noteSlot{}); len(lines) != 1 {
 		t.Errorf("shared-token lines = %q, want the note alone", lines)
 	}
 	entry.Sentinel = jsonout.UsageTokenExpired
-	if lines := usageEntryLines(entry); len(lines) != 2 {
+	if lines := usageEntryLines(entry, noteSlot{}); len(lines) != 2 {
 		t.Errorf("control: token_expired lines = %q, want note + last seen", lines)
 	}
 }

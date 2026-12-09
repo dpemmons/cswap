@@ -120,10 +120,11 @@ func (r RateLimit) Note(retryLeft float64, waiting, short bool) string {
 // rate-limit note comes first, dimmed like a sentinel note, then the last
 // reading's bars as the ├/└ tree with their usual age note. With no reading
 // the note stands alone — never "usage unavailable (http-429)". now (epoch s)
-// times the retry clause.
-func accountUsageLines(entry usage.UsageEntry, rl *RateLimit, now float64) []string {
+// times the retry clause; slot is the row the lines are shown on (a sentinel
+// note's renewal hint, DESIGN A32).
+func accountUsageLines(entry usage.UsageEntry, rl *RateLimit, now float64, slot noteSlot) []string {
 	if rl == nil {
-		return usageEntryLines(entry)
+		return usageEntryLines(entry, slot)
 	}
 	left, waiting := entry.RetryWait(now)
 	return append([]string{printer.Dimmed(rl.Note(left, waiting, false))}, readingLines(entry)...)

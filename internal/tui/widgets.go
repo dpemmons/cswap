@@ -209,7 +209,14 @@ func accountCardText(acc reporting.AccountSnapshot, width int, threshold *float6
 			st = segStyle{Fg: colMuted}
 			marker = "·"
 		}
-		t.add(marker+" "+sentinelLabel(acc.Usage.Sentinel), st)
+		// The note fits the card's width by its own ladder (DESIGN A32): a
+		// needs-login note sheds its cause before its command.
+		ladder := sentinelLadder(acc)
+		note := ladder[0]
+		if width > 0 {
+			note = fitLadder(ladder, width-lipgloss.Width("    "+marker+" "))
+		}
+		t.add(marker+" "+note, st)
 		if acc.Usage.Sentinel != apiKeySentinel && acc.Usage.Sentinel != setAsideSentinel && acc.Usage.Sentinel != sharedTokenSentinel {
 			if ls := lastSeenNote(acc.Usage); ls != "" {
 				t.addPlain("\n    ")
@@ -349,7 +356,7 @@ func monitorRow(acc reporting.AccountSnapshot) tableRow {
 		if acc.Usage.Sentinel == apiKeySentinel {
 			fg = colMuted
 		}
-		return newSpanRow(acc.Number, label, sentinelLabel(acc.Usage.Sentinel), fg, stale)
+		return newSpanRowLadder(acc.Number, label, sentinelLadder(acc), fg, stale)
 	}
 	windows := candidateWindows(acc.Usage.LastGood, nil)
 	if len(windows) == 0 {
@@ -414,7 +421,7 @@ func miniAccountPriced(acc reporting.AccountSnapshot, width int, clk renderClock
 		if acc.Usage.Sentinel == apiKeySentinel {
 			st = segStyle{Fg: colMuted}
 		}
-		t.spanWhole(sentinelLabel(acc.Usage.Sentinel), st)
+		t.spanWhole(fitLadder(sentinelLadder(acc), width-t.at), st)
 		return t.fit(width)
 	}
 

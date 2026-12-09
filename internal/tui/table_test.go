@@ -866,7 +866,8 @@ func panelEntriesOf(snap *reporting.AccountsSnapshot, model *string, quarantined
 		case quarantine:
 			e.label, e.color = quarantineLabel(reason), colSevWarn
 		case acc.Usage.Sentinel != "":
-			e.label, e.color = sentinelLabel(acc.Usage.Sentinel), colMuted
+			ladder := sentinelLadder(acc)
+			e.label, e.labelAlts, e.color = ladder[0], ladder[1:], colMuted
 		case bindingPct(acc.Usage.LastGood, models) == nil:
 			e.label, e.color = "usage unknown", colMuted
 		default:
@@ -977,7 +978,7 @@ func TestTableCountdownGrammar(t *testing.T) {
 // as the slot number, once the label itself is down to its bare ellipsis.
 func TestWindowTableSpanRowFitsWidth(t *testing.T) {
 	snap := heteroSnapshot(t)
-	full := sentinelLabel(jsonout.UsageReloginRequired)
+	ladder := sentinelLadder(accountIn(t, snap, "6"))
 	for _, width := range []int{140, 120, 90, 60, 40, 25} {
 		rt := tablePanelQ(t, snap, nil, width)
 		assertNoWrap(t, rt, width)
@@ -987,7 +988,7 @@ func TestWindowTableSpanRowFitsWidth(t *testing.T) {
 		}
 		_, label := rowParts(t, row, "6")
 		message := strings.TrimLeft(label, " ")
-		assertTruncation(t, "span message", message, full, width)
+		assertLadderTruncation(t, "span message", message, ladder, width)
 	}
 	// The ROW narrows its own message: at width 34 the label cell has 21 columns
 	// left for the 26-column quarantine message, so the message is cut by the row
@@ -1112,14 +1113,15 @@ func spanFallbackRow(t *testing.T, snap *reporting.AccountsSnapshot, slot string
 		if acc.Number != slot {
 			continue
 		}
-		label, color := "usage unknown", colMuted
+		ladder, color := []string{"usage unknown"}, colMuted
 		switch {
 		case slot == "3":
-			label, color = quarantineLabel("invalid_grant"), colSevWarn
+			ladder, color = []string{quarantineLabel("invalid_grant")}, colSevWarn
 		case acc.Usage.Sentinel != "":
-			label = sentinelLabel(acc.Usage.Sentinel)
+			ladder = sentinelLadder(acc) // DESIGN A32: the row's own wordings
 		}
-		return candidateLabelRow(acc.Number, acc.Email, label, color, width)
+		line, _ := candidateLadderRowPriced(acc.Number, acc.Email, ladder, color, width)
+		return line
 	}
 	t.Fatalf("no account in slot %s", slot)
 	return richText{}
@@ -1323,13 +1325,46 @@ func TestWindowTableRowNeverRendersEmpty(t *testing.T) {
 // ("nousage@…" for "usage unknown"), and the message is always last on the line.
 func assertSpanStatesItsReason(t *testing.T, what, row, message string, width int) {
 	t.Helper()
-	stub := firstWord(message)
+	assertSpanStatesItsLadder(t, what, row, []string{message}, width)
+}
+
+// assertSpanStatesItsLadder is assertSpanStatesItsReason over a ladder of
+// wordings, widest first (sentinelLadder, DESIGN A32): the row states one rung
+// whole, or a cut of the narrowest. Every rung shares the first word.
+func assertSpanStatesItsLadder(t *testing.T, what, row string, ladder []string, width int) {
+	t.Helper()
+	stub := firstWord(ladder[0])
 	i := strings.LastIndex(row, stub)
 	if i < 0 {
 		t.Fatalf("at width %d the %s row states no reason: %q\nwant at least %q of %q",
-			width, what, row, stub, message)
+			width, what, row, stub, ladder[0])
 	}
-	assertTruncation(t, what+" message", row[i:], message, width)
+	assertLadderTruncation(t, what+" message", row[i:], ladder, width)
+}
+
+// assertLadderTruncation is assertTruncation over a ladder of wordings, widest
+// first: got is one rung whole, or a marked prefix of the NARROWEST rung — a
+// wider rung is never cut, because the narrower one is drawn instead.
+func assertLadderTruncation(t *testing.T, what, got string, ladder []string, width int) {
+	t.Helper()
+	for _, rung := range ladder {
+		if got == rung {
+			return
+		}
+	}
+	assertTruncation(t, what, got, ladder[len(ladder)-1], width)
+}
+
+// accountIn is the snapshot's account in slot.
+func accountIn(t *testing.T, snap *reporting.AccountsSnapshot, slot string) reporting.AccountSnapshot {
+	t.Helper()
+	for _, acc := range snap.Accounts {
+		if acc.Number == slot {
+			return acc
+		}
+	}
+	t.Fatalf("no account in slot %s", slot)
+	return reporting.AccountSnapshot{}
 }
 
 // TestWindowTableSpanRowAlwaysStatesItsReason is the sweep behind the SPAN
@@ -1345,10 +1380,10 @@ func assertSpanStatesItsReason(t *testing.T, what, row, message string, width in
 // a ladder measuring only its WINDOW rows silently squeezes down to nothing.
 func TestWindowTableSpanRowAlwaysStatesItsReason(t *testing.T) {
 	snap := heteroSnapshot(t)
-	panelSpans := map[string]string{
-		"3": quarantineLabel("invalid_grant"),
-		"6": sentinelLabel(jsonout.UsageReloginRequired),
-		"7": "usage unknown",
+	panelSpans := map[string][]string{
+		"3": {quarantineLabel("invalid_grant")},
+		"6": sentinelLadder(accountIn(t, snap, "6")),
+		"7": {"usage unknown"},
 	}
 	for width := 1; width <= 160; width++ {
 		rt := tablePanelQ(t, snap, nil, width)
@@ -1357,7 +1392,7 @@ func TestWindowTableSpanRowAlwaysStatesItsReason(t *testing.T) {
 			continue // below the flip: the per-row layout has its own contract
 		}
 		for slot, message := range panelSpans {
-			assertSpanStatesItsReason(t, "panel slot "+slot, panelRow(t, rt, slot), message, width)
+			assertSpanStatesItsLadder(t, "panel slot "+slot, panelRow(t, rt, slot), message, width)
 		}
 	}
 
@@ -1365,9 +1400,9 @@ func TestWindowTableSpanRowAlwaysStatesItsReason(t *testing.T) {
 	// has no quarantine notion, so slot 3 is an ordinary window row there; the
 	// sentinel and usage-unknown shapes are the span rows.
 	monitor := &reporting.AccountsSnapshot{ActiveNumber: "", Accounts: snap.Accounts}
-	monitorSpans := map[string]string{
-		"6": sentinelLabel(jsonout.UsageReloginRequired),
-		"7": "usage unknown",
+	monitorSpans := map[string][]string{
+		"6": sentinelLadder(accountIn(t, monitor, "6")),
+		"7": {"usage unknown"},
 	}
 	for width := 1; width <= 160; width++ {
 		if !monitorTabled(t, monitor, width) {
@@ -1375,7 +1410,7 @@ func TestWindowTableSpanRowAlwaysStatesItsReason(t *testing.T) {
 		}
 		lines := monitorLines(t, monitor, width)
 		for slot, message := range monitorSpans {
-			assertSpanStatesItsReason(t, "monitor slot "+slot, monitorSlotRow(t, lines, slot), message, width)
+			assertSpanStatesItsLadder(t, "monitor slot "+slot, monitorSlotRow(t, lines, slot), message, width)
 		}
 	}
 }
@@ -1708,7 +1743,9 @@ func reloginSnapshot() *reporting.AccountsSnapshot {
 // three healthy emails are whole at every width from 35 up, and the table flips
 // at 18. Measured at the message's full width instead they would be whole only
 // from 108 up, and a bare ellipsis at every width through 91 — which is to say
-// at every terminal anyone uses.
+// at every terminal anyone uses. (Those figures are for the 71-column
+// account-agnostic note this was found on; the hinted note's widest rung,
+// sentinelLadder's 93 columns, is 22 columns longer still.)
 func TestPanelKeepsEmailsBesideAReloginSlot(t *testing.T) {
 	snap := reloginSnapshot()
 	emails := map[string]string{"2": "dpemmons@gmail.com", "3": "ge@dpemmons.com", "4": "de@dpemmons.com"}
@@ -1727,8 +1764,8 @@ func TestPanelKeepsEmailsBesideAReloginSlot(t *testing.T) {
 			}
 		}
 		// ... and the span row still states its reason, cut into what is left.
-		assertSpanStatesItsReason(t, "panel slot 5", panelRow(t, rt, "5"),
-			sentinelLabel(jsonout.UsageReloginRequired), width)
+		assertSpanStatesItsLadder(t, "panel slot 5", panelRow(t, rt, "5"),
+			sentinelLadder(accountIn(t, snap, "5")), width)
 		assertNoWrap(t, rt, width)
 	}
 	if tabled == 0 {

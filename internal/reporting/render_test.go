@@ -173,7 +173,7 @@ func TestFormatUsageLines_SpendRow(t *testing.T) {
 
 func TestUsageEntryLines_SentinelNote(t *testing.T) {
 	entry := usage.WithSentinel(usage.UsageEntry{}, jsonout.UsageReloginRequired)
-	got := usageEntryLines(entry)
+	got := usageEntryLines(entry, noteSlot{})
 	want := []string{"re-login needed — login expired or refresh token dead; run: cswap login"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("usageEntryLines = %q want %q", got, want)
@@ -189,7 +189,7 @@ func TestUsageEntryLines_SentinelWithLastSeen(t *testing.T) {
 		LastGood:  map[string]any{"five_hour": map[string]any{"pct": 75.0}},
 		FetchedAt: &fetchedAt,
 	}
-	got := usageEntryLines(entry)
+	got := usageEntryLines(entry, noteSlot{})
 	if len(got) != 2 {
 		t.Fatalf("got %q", got)
 	}
@@ -208,7 +208,7 @@ func TestUsageEntryLines_APIKeySentinelNoLastSeen(t *testing.T) {
 		LastGood:  map[string]any{"five_hour": map[string]any{"pct": 75.0}},
 		FetchedAt: &fetchedAt,
 	}
-	got := usageEntryLines(entry)
+	got := usageEntryLines(entry, noteSlot{})
 	if len(got) != 1 || got[0] != "API key (no quota)" {
 		t.Errorf("api-key entry = %q (should suppress last-seen)", got)
 	}
@@ -221,7 +221,7 @@ func TestUsageEntryLines_MeasurementTreeGlyphs(t *testing.T) {
 			"seven_day": map[string]any{"pct": 50.0, "clock": "21:00", "countdown": "2h"},
 		},
 	}
-	got := usageEntryLines(entry)
+	got := usageEntryLines(entry, noteSlot{})
 	if len(got) != 2 {
 		t.Fatalf("got %q", got)
 	}
@@ -242,7 +242,7 @@ func TestUsageEntryLines_AgeAnnotationOnStaleServed(t *testing.T) {
 		FetchedAt: &fetchedAt,
 		AgeS:      &ageS,
 	}
-	got := usageEntryLines(entry)
+	got := usageEntryLines(entry, noteSlot{})
 	if len(got) != 1 {
 		t.Fatalf("got %q", got)
 	}
@@ -260,7 +260,7 @@ func TestUsageEntryLines_FreshServedNoAgeAnnotation(t *testing.T) {
 		FetchedAt: &fetchedAt,
 		AgeS:      &ageS,
 	}
-	got := usageEntryLines(entry)
+	got := usageEntryLines(entry, noteSlot{})
 	if strings.Contains(got[0], " · ") {
 		t.Errorf("fresh line should carry no age note: %q", got[0])
 	}
@@ -268,7 +268,7 @@ func TestUsageEntryLines_FreshServedNoAgeAnnotation(t *testing.T) {
 
 func TestUsageEntryLines_NeitherShowsUnavailableWithError(t *testing.T) {
 	entry := usage.UsageEntry{LastError: "http-401"}
-	got := usageEntryLines(entry)
+	got := usageEntryLines(entry, noteSlot{})
 	want := []string{"usage unavailable (http-401)"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("usageEntryLines = %q want %q", got, want)
@@ -276,7 +276,7 @@ func TestUsageEntryLines_NeitherShowsUnavailableWithError(t *testing.T) {
 }
 
 func TestUsageEntryLines_NeitherNoErrorPlain(t *testing.T) {
-	got := usageEntryLines(usage.UsageEntry{})
+	got := usageEntryLines(usage.UsageEntry{}, noteSlot{})
 	want := []string{"usage unavailable"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("usageEntryLines = %q want %q", got, want)

@@ -409,7 +409,8 @@ func (a *autoScreen) candidatesText(snap *reporting.AccountsSnapshot, width int,
 			entry.label, entry.color = quarantineLabel(a.quarantined[acc.Number]), colSevWarn
 			ranked = append(ranked, candidateRank{number: acc.Number, bestKey: 997.0, tier: 4})
 		case acc.Usage.Sentinel != "":
-			entry.label, entry.color = sentinelLabel(acc.Usage.Sentinel), colMuted
+			ladder := sentinelLadder(acc)
+			entry.label, entry.labelAlts, entry.color = ladder[0], ladder[1:], colMuted
 			ranked = append(ranked, candidateRank{number: acc.Number, bestKey: 998.0, tier: 5})
 		case pct == nil:
 			entry.label, entry.color = "usage unknown", colMuted
@@ -507,7 +508,15 @@ type candidateEntry struct {
 	email   string
 	windows []candidateWindow
 	label   string // "" → a readable usage row; else why the engine cannot pick it
-	color   string
+	// labelAlts are narrower wordings of label, widest first (a sentinel's
+	// ladder, DESIGN A32); both layouts draw the widest that fits.
+	labelAlts []string
+	color     string
+}
+
+// labelLadder is the entry's label and its narrower wordings, widest first.
+func (e candidateEntry) labelLadder() []string {
+	return append([]string{e.label}, e.labelAlts...)
 }
 
 // candidateTableOpts is the panel's slot-cell chrome: rows indented two columns
@@ -537,7 +546,7 @@ func candidateTableRows(entries []candidateEntry) []tableRow {
 		var label richText
 		label.addFg(e.email, colForeground)
 		if e.label != "" {
-			rows = append(rows, newSpanRow(e.number, label, e.label, e.color, false))
+			rows = append(rows, newSpanRowLadder(e.number, label, e.labelLadder(), e.color, false))
 			continue
 		}
 		rows = append(rows, newWindowRow(e.number, label, e.windows, false))
@@ -558,7 +567,7 @@ func (e candidateEntry) rowText(width int, now float64) richText {
 // labeled row is indifferent to — it states a reason and no reset at all.
 func (e candidateEntry) rowPriced(width int, clk renderClock) (richText, layoutScore) {
 	if e.label != "" {
-		return candidateLabelRowPriced(e.number, e.email, e.label, e.color, width)
+		return candidateLadderRowPriced(e.number, e.email, e.labelLadder(), e.color, width)
 	}
 	return candidateRowPriced(e.number, e.email, e.windows, width, clk)
 }
@@ -650,7 +659,9 @@ func pricedRowText(body pricedText, width int) (richText, layoutScore) {
 // The row NEVER wraps, on the same precedence candidateRow uses: the slot number
 // always survives, the email clips first (down to the bare ellipsis), and the
 // label — the reason the row is on the panel at all — truncates with an ellipsis
-// only as the last resort. The label text itself is never reworded to fit.
+// only as the last resort. The label text itself is never reworded to fit; a
+// sentinel's narrower wordings are chosen before any of that, by
+// candidateLadderRowPriced.
 func candidateLabelRow(number, email, label, color string, width int) richText {
 	line, _ := candidateLabelRowPriced(number, email, label, color, width)
 	return line
@@ -661,8 +672,18 @@ func candidateLabelRow(number, email, label, color string, width int) richText {
 // two quantities the shared table's SPAN row is priced on, so the panel can hold
 // one layout against the other at the same width.
 func candidateLabelRowPriced(number, email, label, color string, width int) (richText, layoutScore) {
+	return candidateLadderRowPriced(number, email, []string{label}, color, width)
+}
+
+// candidateLadderRowPriced is candidateLabelRowPriced over a ladder of label
+// wordings, widest first (DESIGN A32): the widest that fits beside the whole
+// email is the label, so a needs-login note sheds its cause before the email
+// and keeps its command; only the narrowest wording clips the email, and only
+// it is ever cut. The shared table's SPAN row chooses the same way (tableLine).
+func candidateLadderRowPriced(number, email string, ladder []string, color string, width int) (richText, layoutScore) {
 	head := candidateNumber(number)
 	fixed := lipgloss.Width(head) + lipgloss.Width(candidateGap)
+	label := fitLadder(ladder, width-fixed-lipgloss.Width(email))
 	shownEmail, shownLabel := email, label
 	if over := fixed + lipgloss.Width(email) + lipgloss.Width(label) - width; over > 0 {
 		budget := lipgloss.Width(email) - over

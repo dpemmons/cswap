@@ -228,7 +228,9 @@ Markers, per line:
   reaches its hard expiry within the warn window (7 days by default; set
   `CSWAP_LOGIN_WARN_DAYS` to change it), or has passed it. An inactive account
   whose login has expired is no longer fetched; its usage line reads `re-login
-  needed — login expired or refresh token dead; run: cswap login`. An inactive
+  needed — login expired or refresh token dead; run: cswap login N`, with the
+  account's own slot number (the TUI says to run it in another terminal; on
+  the active account both say `/login in Claude Code, then cswap add`). An inactive
   set-aside account carries no expiry marker, because its stored credential is
   another account's.
 

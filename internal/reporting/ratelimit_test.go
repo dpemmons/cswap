@@ -127,7 +127,7 @@ func TestAccountUsageLines_RateLimitedNoteThenBars(t *testing.T) {
 	est := 62.0
 	rl := &RateLimit{BySessions: true, Estimate: &est}
 
-	got := accountUsageLines(e, rl, now)
+	got := accountUsageLines(e, rl, now, noteSlot{})
 	if len(got) != 2 {
 		t.Fatalf("lines = %q, want the note and one bar line", got)
 	}
@@ -139,7 +139,7 @@ func TestAccountUsageLines_RateLimitedNoteThenBars(t *testing.T) {
 	}
 
 	bare := usage.UsageEntry{LastError: "http-429", RetryAfterUntil: &until}
-	got = accountUsageLines(bare, &RateLimit{}, now)
+	got = accountUsageLines(bare, &RateLimit{}, now, noteSlot{})
 	if len(got) != 1 || got[0] != "rate-limited by the usage endpoint · retry in 3m" {
 		t.Errorf("no reading: lines = %q, want the note alone", got)
 	}

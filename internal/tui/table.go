@@ -166,6 +166,11 @@ type tableRow struct {
 	SpanFg  string
 	Stale   bool
 	kind    tableRowKind
+	// spanAlts are narrower wordings of Span, widest first (sentinelLadder,
+	// DESIGN A32). tableLine draws the widest of Span and these that fits the
+	// row beside its own identity, and cuts only the narrowest. Every one starts
+	// with Span's first word, so none moves the row's floor (spanFloor).
+	spanAlts []string
 }
 
 // newWindowRow builds a WINDOW row: the account's own window cells, and no
@@ -180,6 +185,22 @@ func newWindowRow(slot string, label richText, windows []candidateWindow, stale 
 func newSpanRow(slot string, label richText, span, spanFg string, stale bool) tableRow {
 	return tableRow{Slot: slot, Label: oneLineRich(label), Span: oneLine(span),
 		SpanFg: spanFg, Stale: stale, kind: spanRowKind}
+}
+
+// newSpanRowLadder is newSpanRow over a ladder of wordings, widest first: the
+// row carries ladder[0] as its Span and the rest as its narrower alternatives.
+func newSpanRowLadder(slot string, label richText, ladder []string, spanFg string, stale bool) tableRow {
+	r := newSpanRow(slot, label, ladder[0], spanFg, stale)
+	for _, alt := range ladder[1:] {
+		r.spanAlts = append(r.spanAlts, oneLine(alt))
+	}
+	return r
+}
+
+// spanFor is the wording a SPAN row draws with width columns for its message:
+// the widest of Span and its alternatives that fits, else the narrowest.
+func (r tableRow) spanFor(width int) string {
+	return fitLadder(append([]string{r.Span}, r.spanAlts...), width)
 }
 
 // span reports whether the row is laid out as one spanning message.
@@ -1926,9 +1947,14 @@ func tableElision(n int) string {
 func tableLine(r tableRow, cells []tableCell, cols []*windowColumn, slotW, slotNumW, labelW, width int, opts tableOpts) (richText, layoutScore) {
 	var t pricedText
 	t.chrome(spaces(opts.indent)+padLeft(r.Slot, slotNumW)+tableSlotGap, opts.slotStyle)
-	identW := labelW
+	identW, msg := labelW, r.Span
 	if r.span() {
-		identW = spanIdentW(r.Span, width, slotW, labelW)
+		// The wording is chosen against the row's identity drawn whole (as far as
+		// the shared cell allows), so a narrow row sheds a needs-login note's
+		// cause before its identity; only the narrowest wording narrows the
+		// identity, and only it is ever cut (DESIGN A32).
+		msg = r.spanFor(spanBudget(width, slotW, min(rtWidth(r.Label), labelW)))
+		identW = spanIdentW(msg, width, slotW, labelW)
 	}
 	label := truncRich(r.Label, identW)
 	t.identity(label, rtWidth(r.Label))
@@ -1955,8 +1981,8 @@ func tableLine(r tableRow, cells []tableCell, cols []*windowColumn, slotW, slotN
 		// identity, spent on this row's own message, costing no other account a
 		// column.
 		t.chrome(tableGutter, segStyle{})
-		t.span(clipText(r.Span, spanBudget(width, slotW, rtWidth(label))),
-			segStyle{Fg: r.SpanFg}, lipgloss.Width(r.Span))
+		t.span(clipText(msg, spanBudget(width, slotW, rtWidth(label))),
+			segStyle{Fg: r.SpanFg}, lipgloss.Width(msg))
 		return finishTableLine(t, width)
 	}
 	t.chrome(spaces(labelW-rtWidth(label)), segStyle{})

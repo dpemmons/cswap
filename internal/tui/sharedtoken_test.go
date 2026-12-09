@@ -28,7 +28,7 @@ func TestSharedTokenSentinelHasNoLastSeen(t *testing.T) {
 		},
 	}
 	got := accountCardText(acc, 120, nil, 0).plain()
-	if note := sentinelNotes[jsonout.UsageSharedToken]; note == "" || !strings.Contains(got, sentinelLabel(jsonout.UsageSharedToken)) {
+	if note := sentinelLadder(acc)[0]; !strings.Contains(got, note) {
 		t.Errorf("card does not state the shared-token note %q: %q", note, got)
 	}
 	if strings.Contains(got, "last seen") {

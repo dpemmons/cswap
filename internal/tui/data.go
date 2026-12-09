@@ -14,8 +14,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"git.dpemmons.com/dpemmons/cswap/internal/jsonout"
 	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
+	"git.dpemmons.com/dpemmons/cswap/internal/reporting"
 	"git.dpemmons.com/dpemmons/cswap/internal/usage"
 )
 
@@ -46,15 +49,21 @@ const staleOKS = usage.StaleOKS
 // oauth.RelevantWindows itself instead of re-implementing its matcher.
 const allModelsSentinel = "all"
 
-// sentinelNotes maps a sentinel state to the exact wording cswap list prints
-// (09§12 SENTINEL_NOTES). The fallback is the raw sentinel string. Byte-
-// identical to reporting's own map so both surfaces describe a state the same:
-// an unmapped state is a diagnostic identifier the store wrote, and every
-// surface — cswap list, the account card, the watch and switch screens, the
-// shared table's span row — states it verbatim. What a NARROW table may cut off
-// such a string is a layout question and is answered in the layout (spanFloor).
-// The re-login note covers a dead refresh token and a login past its hard
-// expiry alike (DESIGN A30), and points at `cswap login`.
+// sentinelNotes maps a sentinel state to its account-agnostic note (09§12
+// SENTINEL_NOTES). The fallback is the raw sentinel string. The map has the same
+// entries as reporting's own: an unmapped state is a diagnostic identifier the
+// store wrote, and every surface — cswap list, the account card, the watch and
+// switch screens, the shared table's span row — states it verbatim. What a
+// NARROW table may cut off such a string is a layout question and is answered
+// in the layout (spanFloor). The re-login note covers a dead refresh token and a
+// login past its hard expiry alike (DESIGN A30), and points at `cswap login`.
+//
+// The rendered notes are NOT identical to cswap list's. Every surface here that
+// shows an ACCOUNT renders its sentinel through sentinelLadder (DESIGN A32): a
+// needs-login state names its renewal for that row — "run cswap login 18 in
+// another terminal" on an inactive slot, Claude Code's /login on the active
+// account — where cswap list says "run: cswap login 18". This map is the note
+// for a sentinel with no row behind it.
 var sentinelNotes = map[string]string{
 	jsonout.UsageTokenExpired:        "token expired — Claude Code refreshes the active account",
 	jsonout.UsageAPIKey:              "API key (no quota)",
@@ -64,12 +73,76 @@ var sentinelNotes = map[string]string{
 	jsonout.UsageSharedToken:         "shared token — another login holds this token; not fetched or refreshed",
 }
 
-// sentinelLabel returns the human note for a sentinel state (09§6.3).
+// sentinelLabel returns the account-agnostic note for a sentinel state
+// (09§6.3).
 func sentinelLabel(sentinel string) string {
 	if note, ok := sentinelNotes[sentinel]; ok {
 		return note
 	}
 	return sentinel
+}
+
+// claudeCodeRenewalHint is the active account's renewal route on a TUI note
+// (DESIGN A32): reporting.ClaudeCodeRenewal's words without the verb.
+const claudeCodeRenewalHint = "/login in Claude Code, then cswap add"
+
+// sentinelLadder is the note for acc's sentinel as the TUI renders it on acc's
+// own row, widest first (DESIGN A32). A layout draws the widest rung that fits
+// (fitLadder) and cuts only the last one.
+//
+// A needs-login sentinel (reporting.SentinelParts) names how that row is
+// renewed (reporting.SentinelRenewal). An inactive slot gets the command with
+// its own slot number, the argument cswap login takes, and "in another
+// terminal", since this one is running the TUI:
+//
+//	re-login needed — run cswap login 18 in another terminal (login expired or refresh token dead)
+//	re-login needed — run cswap login 18 in another terminal
+//	re-login needed — run cswap login 18
+//
+// The active account, which cswap login refuses, gets "/login in Claude Code,
+// then cswap add" and the same cause, in two rungs.
+//
+// The hint comes BEFORE the cause, so every rung is a PREFIX of the rung above
+// it: a narrow row sheds the cause first, then "in another terminal", and the
+// command is the last thing it loses; and a wider terminal only ever adds to the
+// message (TestSpanMonotonicity). Every rung starts with the same state word, so
+// no rung moves the span floor (spanFloor). Every other sentinel, and a row
+// with no slot number, is one rung: its sentinelLabel.
+func sentinelLadder(acc reporting.AccountSnapshot) []string {
+	sentinel := acc.Usage.Sentinel
+	head, cause, ok := reporting.SentinelParts(sentinel)
+	if !ok || acc.Number == "" {
+		return []string{sentinelLabel(sentinel)}
+	}
+	var hints []string
+	switch reporting.SentinelRenewal(sentinel, acc.IsActive, acc.Kind) {
+	case reporting.RenewalCswapLogin:
+		cmd := "run cswap login " + acc.Number
+		hints = []string{cmd + " in another terminal", cmd}
+	case reporting.RenewalClaudeCode:
+		hints = []string{claudeCodeRenewalHint}
+	default:
+		return []string{sentinelLabel(sentinel)}
+	}
+	var ladder []string
+	if cause != "" {
+		ladder = append(ladder, head+" — "+hints[0]+" ("+cause+")")
+	}
+	for _, h := range hints {
+		ladder = append(ladder, head+" — "+h)
+	}
+	return ladder
+}
+
+// fitLadder is the widest rung of ladder (widest first) that fits in width
+// columns, or the last rung when none does, for the caller to cut.
+func fitLadder(ladder []string, width int) string {
+	for _, rung := range ladder {
+		if lipgloss.Width(rung) <= width {
+			return rung
+		}
+	}
+	return ladder[len(ladder)-1]
 }
 
 // windowPct returns the utilization pct of one top-level window

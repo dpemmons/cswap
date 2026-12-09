@@ -165,6 +165,21 @@ fetched from the live login as usual; the set-aside marker is shown on any
 set-aside row, active or not. Neither sentinel prints a `last seen` line,
 because the stored reading may be another account's quota.
 
+**Renewal hints.** The four usage lines `cswap login` fixes end with the
+command that fixes them. On an inactive OAuth account that is `run: cswap
+login <n>`, with the account's own slot number. It follows the line's cause
+after `; `, or the dash when the line has no cause: `re-login needed — login
+expired or refresh token dead; run: cswap login 4`, `no credentials — run:
+cswap login 4`, and the set-aside and shared-token lines above followed by
+`; run: cswap login 4`. `cswap login` refuses the active account, so on the
+active row (in `cswap list` and `cswap status`) the two lines read `re-login
+needed — login expired or refresh token dead; renew with /login in Claude
+Code, then cswap add` and `no credentials — renew with /login in Claude Code,
+then cswap add` instead. On Windows, where `cswap login` is not supported,
+every account gets the `/login` route, and the set-aside and shared-token
+lines name no command. An API-key account's line names no command. The
+`--json` output is unchanged.
+
 **Login expiry.** A Claude Code login has a hard expiry, which Claude Code
 records in the credential as `claudeAiOauth.refreshTokenExpiresAt` (epoch
 milliseconds). Refreshing the access token does not move it; after it, the
@@ -185,7 +200,8 @@ expiry, to allow for clock skew.
 - An inactive account whose login has expired is not fetched or refreshed,
   because its refresh token can only be refused. Its `usageStatus` is
   `relogin_required`, and its usage line reads `re-login needed — login
-  expired or refresh token dead; run: cswap login`. `cswap auto` does not
+  expired or refresh token dead; run: cswap login <n>`, with the account's
+  own slot number. `cswap auto` does not
   switch to it, because it has no headroom. The state is derived on every read
   and never stored, so it clears as soon as a new login lands in the slot.
   There is one exception: the account's session profile (`cswap run`,
@@ -2808,6 +2824,20 @@ per-account rows do not carry it, because they are laid out without a clock;
 an inactive account whose login has expired shows the re-login note there
 instead.
 
+The TUI's notes for the states `cswap login` fixes name the command with the
+account's slot number and say to run it in another terminal, since this one is
+running the TUI: `re-login needed — run cswap login 4 in another terminal
+(login expired or refresh token dead)`, `no credentials — run cswap login 4 in
+another terminal`, and the same for a set-aside or shared-token account, with
+its explanation in the parentheses. On the active account the note reads
+`re-login needed — /login in Claude Code, then cswap add (…)` or `no
+credentials — /login in Claude Code, then cswap add`, because `cswap login`
+refuses the active account. Where the row is too narrow for the whole note, it
+drops the parenthesised explanation first, then `in another terminal`, and the
+command last: `re-login needed — run cswap login 4`. Each shorter form is the
+start of the longer one, and a row draws the longest form that fits beside
+the account's whole identity before it narrows the identity at all.
+
 While the disable or remove submenu is open, the accounts monitor above it shows
 only the active account's card, without the per-account rows it shows on
 every other screen. The submenu is already listing the roster; the card
@@ -2869,7 +2899,7 @@ emails differ in length. What IS shared, and laid out against the SAME
 width on every row, is how far the identity column as a WHOLE may narrow: a
 labeled row's own reason may narrow it only as far as the reason's own
 guaranteed floor requires, never by its full length: a single long reason
-(the re-login sentinel's note runs to 71 characters) narrowing the shared
+(the re-login sentinel's note runs past 90 characters) narrowing the shared
 column on behalf of its own full text would buy itself room out of every
 OTHER candidate's email, on the panel and the monitor alike. The floor a
 reason is guaranteed is its classifying first word plus a trailing

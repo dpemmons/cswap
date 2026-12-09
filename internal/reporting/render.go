@@ -26,12 +26,19 @@ import (
 // design, so an age note there would be permanent noise.
 const usageAgeNoteS = usage.ServeTTLS
 
-// sentinelNotes maps a sentinel state to its human note; the fallback is the raw
-// sentinel string (spec 02§11.1 SENTINEL_NOTES). The same wording is rendered by
-// the TUI so both surfaces describe a state identically. The re-login note names
-// both causes of that state — a dead refresh token and a login past its hard
-// expiry (DESIGN A30) — and points at `cswap login`, which lists the account and
-// says how to renew it (the active account included, which it will not log in).
+// sentinelNotes maps a sentinel state to its account-agnostic human note; the
+// fallback is the raw sentinel string (spec 02§11.1 SENTINEL_NOTES). The TUI
+// keeps a copy of this map with the same entries (tui/data.go). The re-login
+// note names both causes of that state — a dead refresh token and a login past
+// its hard expiry (DESIGN A30) — and points at `cswap login`, which lists the
+// account and says how to renew it.
+//
+// This is the note for a row nobody named. `cswap list` and `cswap status` know
+// the row, and render the four needs-login sentinels through sentinelNoteFor
+// (loginhint.go, DESIGN A32), which names the slot ("run: cswap login 18") or,
+// on the active account, Claude Code's /login. The TUI words its hints
+// differently again ("… in another terminal", and a width-fitted ladder), so the
+// two surfaces' rendered notes are NOT byte-identical; only these base maps are.
 var sentinelNotes = map[string]string{
 	jsonout.UsageTokenExpired:        "token expired — Claude Code refreshes the active account",
 	jsonout.UsageAPIKey:              "API key (no quota)",
@@ -42,17 +49,14 @@ var sentinelNotes = map[string]string{
 }
 
 // usageEntryLines returns the styled usage lines (sans indent) for one account's
-// entry (spec 02§11.1). Sentinel states render their note first, with a
-// supplementary "last seen" line when an older measurement exists; measurements
-// render age-annotated once older than usageAgeNoteS; an account with neither
-// shows "usage unavailable" plus the last fetch error.
-func usageEntryLines(entry usage.UsageEntry) []string {
+// entry (spec 02§11.1), shown on row slot. Sentinel states render their note
+// first (sentinelNoteFor: a needs-login note names its renewal for that row,
+// DESIGN A32), with a supplementary "last seen" line when an older measurement
+// exists; measurements render age-annotated once older than usageAgeNoteS; an
+// account with neither shows "usage unavailable" plus the last fetch error.
+func usageEntryLines(entry usage.UsageEntry, slot noteSlot) []string {
 	if entry.Sentinel != "" {
-		note := sentinelNotes[entry.Sentinel]
-		if note == "" {
-			note = entry.Sentinel
-		}
-		out := []string{printer.Dimmed(note)}
+		out := []string{printer.Dimmed(sentinelNoteFor(entry.Sentinel, slot))}
 		// No "last seen" under an API key (no quota to have seen), a set-aside
 		// slot (the reading, if any, is another account's quota) or a
 		// shared-token slot (whose account the reading belongs to is unproven).
