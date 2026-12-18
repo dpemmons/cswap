@@ -449,7 +449,9 @@ The value is matched, case-insensitively, against the display name of the
 account's scoped weekly window. An exhausted per-model weekly window then reads
 as at-limit even when the account-wide 7-day window has headroom. A name that
 matches no window is a silent no-op — use the display name exactly as it appears
-in the account's per-model usage rows.
+in the account's per-model usage rows. In `cswap tui`, the auto-switch screen's
+`m` key turns per-model limits on (`all`) or off and saves the choice to the same
+setting.
 
 **Renewal-ordered switching.** By default auto-switch tries the qualifying
 target with the most headroom first (`autoswitch.strategy best`). Setting the

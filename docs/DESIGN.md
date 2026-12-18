@@ -5226,3 +5226,101 @@ No existing test was re-baselined: no existing fixture carries
 Measured on 2026-12-09, at the tree committed with this section: 25 mutation
 probes, one edit each applied in isolated copies, all red; every test named
 above reddened by at least one.
+
+## A34. Per-model limit toggle in the auto screen (Go-side extension)
+
+**What it is.** The TUI auto-switch screen binds `m` ("Model limits" in the
+footer) to a single on/off toggle over `autoswitch.model`: ON writes `all`
+(every scoped per-model weekly window counts toward the switch decision), OFF
+removes the key (nil, the default: account-wide 5h/7d only). The state is
+shown on the summary line, between the threshold and the poll cadence: ` · model limits off`, or ` · model limits on (Fable)` naming the
+scoped windows the counted axis matches across the current snapshot (the
+engine's own matcher, `oauth.RelevantWindows`), falling back to an explicitly
+configured name list, then to a bare ` · model limits on`. A successful toggle
+logs `— per-model limits on (saved): switching also when a model's weekly
+limit (Fable) reaches the threshold —` (generic: `… when any model's weekly
+limit reaches the threshold —`) or `— per-model limits off (saved): switching
+on account-wide 5h/7d only —`. Implementation: `toggleModelLimits`,
+`modelLimitsLadder`, `countedScopedNames`, and `summaryText(snap, width)` in
+`internal/tui/autoview.go`.
+
+**Why it is persisted, unlike the threshold adjust.** The `t` threshold
+adjust is session-only and never written (09§4.5). The model toggle is
+deliberately the opposite: it writes `settings.json` through the existing
+`settings.SetSetting` / `settings.UnsetSetting` path (user decision
+2026-12-17), so `cswap auto`, the dashboard's at-limit markers, and later TUI
+sessions all decide on the same axis. The two differ in kind: the threshold is
+tuned while watching and reverts on exit; which limits count is a policy
+choice the user expects to stick. The write happens first; if it fails (for
+example a `settings.json` that is not valid JSON, which the strict write path
+refuses rather than overwrite), `a.settings` is left unchanged, the engine is
+not touched, and the error is logged and raised as an error toast.
+
+**Name lists.** One toggle covers every per-model limit. A configured name
+list (`Fable,Opus`, set with `cswap config set`) reads as ON; the first `m`
+turns it OFF (unset) and the next writes `all`. The list is not restored. The
+toggle never writes a list; users who want a subset keep using `cswap config
+set autoswitch.model`.
+
+**The engine restart.** The engine fixes its model axis at construction
+(`NewEngine`, 05§8); `ApplyThreshold` retargets the threshold only. So a saved
+toggle rebuilds the engine with `restartEngine(m, a.dryRun)`, the dry↔live
+restart path (09§4.3): the mode is kept (a LIVE engine is rebuilt LIVE with no
+second confirmation, since the user confirmed going live already), and
+`a.settings` carries any session threshold override into the new engine.
+`NewEngine` re-pins the poll planner (`SetPollPolicyInputs`) on the new
+models, so the one surface that caches the model axis — the poll-policy pin —
+follows the toggle. No `Wake` is sent: a fresh `RunLoop` drains its wake
+channel and ticks at once, so a wake would at best be discarded and at worst
+cause a second back-to-back tick. With no engine in the build the toggle still
+saves and updates the display. While the threshold is being adjusted, `m` is
+neither shown in the footer nor acted on (the footer's hidden-means-inert
+convention): with it, the adjusting footer overflowed 80 columns and lost
+`esc Back`. A
+store-only refresh follows a successful toggle, so the snapshot's at-limit
+markers (`reporting.configuredModels`, which reads `settings.Load` per pass)
+reflect the saved axis without waiting for the next poll. The candidates
+header's `counting …` note reads `a.settings.Model` on every render. The
+dashboard accounts monitor is unaffected: its axis is always 5h/7d (A18).
+
+**Summary-line width.** The summary line was previously unfitted. It is now
+fitted to the width the mode badge leaves: the widest model-limits wording
+that fits is used (the names go first), and a line that still overflows is cut
+with an ellipsis rather than wrapped. Because the state sits before the poll
+cadence and strategy segments, the cut takes those first. Below the width of
+the badge plus `auto-switch · threshold N% · model limits off` (57 columns in
+dry-run, 54 live, 10 more with ` (session)`) the cut reaches the state itself;
+the footer's `m Model limits` and the toggle's log line remain.
+
+**A stopped engine never switches.** `Engine.Stop` does not interrupt a tick,
+and the toggle can rebuild a LIVE engine as LIVE — the first restart path with
+a live engine on both sides. Without a guard, the old engine's in-flight tick
+could still switch (its at-limit and failover triggers re-check nothing under
+the state lock) while the new one ticked at once on the other axis: two real
+switches, the first unlogged because the screen's generation guard drops the
+old engine's events. `Tick` therefore checks `stopped()` at the top of each
+candidate iteration (no token refresh, quarantine write or switch once
+stopped) and again in `perform` under the state lock, after the decision's
+network phase. This also closes the same silent switch after LIVE→dry-run.
+`cswap auto --once` never stops its engine, so it is unaffected. A residual
+interleaving remains: an old engine that passed the check just before `Stop`
+may still switch while the new one decides against the pre-switch active
+account; both serialize on the state lock, as concurrent engines always have
+(05§5). Pinned by `TestStoppedBeforeTickDoesNotSwitch` and
+`TestStoppedMidTickDoesNotSwitch` (`internal/autoswitch/engine_test.go`).
+
+**Open risks.** `a.settings` is loaded at mount; a `cswap config set
+autoswitch.model …` from another terminal while the screen is open is not seen
+until remount, and the toggle decides ON/OFF from the in-memory value. The
+residual stop interleaving above. The behaviour is pinned by
+`internal/tui/modellimits_test.go`.
+
+Measured on 2026-12-17 (branch auto-model-toggle off 4db51fa): the new tests
+pass on macOS and Linux (asus-02, all 39 packages ok; on macOS only the
+pre-existing paths, sessprofile, store and testutil failures). 23 of 23
+mutation probes went red, each against a named test: persistence on and off,
+the on/off decision, the engine rebuild and its mode, the save-error path and
+toast, `m` inert and hidden while adjusting, the footer binding, the summary
+segment, width fitting, name shedding, the tiny-width clamp, the key binding,
+the refresh, name-list-as-on, the scoped-name slice, the in-memory update, the
+log line, and both `stopped()` checks plus `stopped()` itself.

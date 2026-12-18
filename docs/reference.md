@@ -2803,7 +2803,25 @@ the switch screen, `enter` switch, `b` best pick, `r` refresh this, `esc` back;
 on the watch screen, `s` switch, `r` refresh all (while a target is selected,
 `enter` confirm and `r` refresh this), `esc` back; on the auto-switch screen,
 `l` go live / dry-run, `t` threshold (with `←`/`→` to adjust and `enter` to
-finish while adjusting), `esc` back.
+finish while adjusting), `m` model limits (not while adjusting), `esc` back.
+
+On the auto-switch screen, `m` turns per-model weekly limits on or off for the
+switch decision, and **saves** the choice to `settings.json` as
+`autoswitch.model` (on writes `all`, off removes the key), so `cswap auto` and
+later sessions decide the same way. This differs from `t`, whose threshold
+change lasts only for the session. A configured name list such as `Fable,Opus`
+counts as on: the first `m` turns it off, and the next writes `all`. The running
+engine restarts in its current mode (dry-run or live) on the new setting,
+keeping a session threshold; `m` does nothing while the threshold is being
+adjusted (finish with `enter` first). A switch the old engine had already
+decided on is dropped rather than made. The summary line beside the mode badge
+states the setting — `model limits off`, or `model limits on (Fable)` naming
+the per-model windows the accounts report; on a narrow terminal the names drop
+first, and below about 57 columns the line is cut and the setting with it — and
+the event log records each change, for example `— per-model limits off (saved):
+switching on account-wide 5h/7d only —`. If `settings.json` cannot be written
+(for example, it is not valid JSON), the setting and the engine are unchanged
+and the log and a toast give the error.
 
 The refresh keys fetch usage now. "Refresh all" fetches every account; "refresh
 this" fetches the account under the cursor. Both bypass the pacing that
@@ -3718,6 +3736,8 @@ visibility alone while it still has room left, so a user can watch a
 model's weekly window climb before deciding to fold it into the switching
 decision; once it runs out it carries its usual severity color regardless
 of the match, the same as any other exhausted window (above).
+The auto-switch screen's `m` key sets this key to `all` or removes it (see
+`cswap tui` above).
 
 ## EXIT STATUS
 

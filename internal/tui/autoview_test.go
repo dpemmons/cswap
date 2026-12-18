@@ -1397,11 +1397,11 @@ func viewLine(t *testing.T, view, want string) string {
 func TestSummaryTextStrategySegment(t *testing.T) {
 	a := newAutoScreen()
 	a.settings = settings.Default()
-	if got := a.summaryText().plain(); strings.Contains(got, "soonest-reset") {
+	if got := a.summaryText(nil, 0).plain(); strings.Contains(got, "soonest-reset") {
 		t.Errorf("best summary = %q, want no soonest-reset segment", got)
 	}
 	a.settings.Strategy = "soonest-reset"
-	got := a.summaryText().plain()
+	got := a.summaryText(nil, 0).plain()
 	if !strings.Contains(got, " · soonest-reset") {
 		t.Errorf("soonest-reset summary = %q, want a ' · soonest-reset' segment", got)
 	}

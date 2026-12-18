@@ -952,3 +952,58 @@ func TestAlreadyActiveNoAction(t *testing.T) {
 		t.Errorf("lastSwitchAt recorded on a no-op switch")
 	}
 }
+
+// -- DESIGN A34: a stopped engine never switches ----------------------------
+
+// TestStoppedBeforeTickDoesNotSwitch: an engine already stopped when its tick
+// reaches the candidate loop neither refreshes the target nor switches.
+func TestStoppedBeforeTickDoesNotSwitch(t *testing.T) {
+	clk := newClk()
+	f := twoAccounts(clk, dictEntry(usageOf(100, 0)), dictEntry(usageOf(10, 0)))
+	f.creds["2"] = nearExpiryCreds(clk, "r2")
+	called := false
+	oc := fakeOAuth(func(string) oauth.RefreshOutcome {
+		called = true
+		return oauth.RefreshOutcome{Credentials: farFutureCreds(clk, "r2-new")}
+	})
+	rec := &recorder{}
+	e := build(t, f, settings.Default(), rec, clk, false, WithOAuthClient(oc))
+	e.Stop()
+	if got := e.Tick(); got != NoAction {
+		t.Fatalf("outcome = %v, want NoAction from a stopped engine", got)
+	}
+	if deref(f.current) != "1" {
+		t.Errorf("active = %q, want 1: a stopped engine switched", deref(f.current))
+	}
+	if called {
+		t.Errorf("a stopped engine refreshed the target's token")
+	}
+	if rec.last("switch") != nil {
+		t.Errorf("a stopped engine emitted a switch event")
+	}
+}
+
+// TestStoppedMidTickDoesNotSwitch: Stop arriving during the tick's network
+// phase (here, the target's token refresh) still prevents the switch — the
+// check under the state lock in perform, not only the loop-top one.
+func TestStoppedMidTickDoesNotSwitch(t *testing.T) {
+	clk := newClk()
+	f := twoAccounts(clk, dictEntry(usageOf(100, 0)), dictEntry(usageOf(10, 0)))
+	f.creds["2"] = nearExpiryCreds(clk, "r2")
+	var e *Engine
+	oc := fakeOAuth(func(string) oauth.RefreshOutcome {
+		e.Stop() // the TUI rebuilds the engine while this refresh is in flight
+		return oauth.RefreshOutcome{Credentials: farFutureCreds(clk, "r2-new")}
+	})
+	rec := &recorder{}
+	e = build(t, f, settings.Default(), rec, clk, false, WithOAuthClient(oc))
+	if got := e.Tick(); got != NoAction {
+		t.Fatalf("outcome = %v, want NoAction once stopped mid-tick", got)
+	}
+	if deref(f.current) != "1" {
+		t.Errorf("active = %q, want 1: an engine stopped mid-tick switched", deref(f.current))
+	}
+	if rec.last("switch") != nil {
+		t.Errorf("an engine stopped mid-tick emitted a switch event")
+	}
+}

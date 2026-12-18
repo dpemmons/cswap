@@ -1,6 +1,7 @@
 // autoview.go — the live auto-switch screen: the real AutoSwitchEngine hosted
 // as a goroutine, its typed events rendered, dry-run/live toggle, session-only
-// threshold adjustment, and the ranked "next best" candidates panel.
+// threshold adjustment, the saved per-model limit toggle (DESIGN A34), and the
+// ranked "next best" candidates panel.
 //
 // Implements spec 09§4: opens in dry-run (§4 preamble), lifecycle mount/unmount
 // (§4.2), engine hosting + the two-guard cross-thread event delivery (§4.3),
@@ -20,6 +21,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"git.dpemmons.com/dpemmons/cswap/internal/autoswitch"
+	"git.dpemmons.com/dpemmons/cswap/internal/oauth"
 	"git.dpemmons.com/dpemmons/cswap/internal/reporting"
 	"git.dpemmons.com/dpemmons/cswap/internal/settings"
 )
@@ -139,6 +141,11 @@ func (a *autoScreen) update(m *Model, msg tea.Msg) tea.Cmd {
 		return a.toggleLive(m)
 	case "t":
 		return a.adjustThreshold(m)
+	case "m":
+		if a.adjusting {
+			return nil // hidden while adjusting, so inert (footer convention)
+		}
+		return a.toggleModelLimits(m)
 	case "left":
 		return a.thresholdStep(m, -1)
 	case "right":
@@ -328,6 +335,127 @@ func (a *autoScreen) endAdjust(m *Model) {
 		a.engine.Wake()
 	}
 	a.appendSystem(fmt.Sprintf("— threshold set to %s%% for this session —", pctLabel(a.settings.Threshold)))
+}
+
+// -- per-model limit toggle (DESIGN A34), persisted ---------------------------
+
+// modelLimitsKey is the settings key the m toggle writes (DESIGN A34).
+const modelLimitsKey = "autoswitch.model"
+
+// modelLimitsOn reports whether the configured model axis counts any per-model
+// weekly window: the "all" sentinel or any non-empty name list (DESIGN A34).
+func (a *autoScreen) modelLimitsOn() bool {
+	return len(settings.ParseModelNames(a.settings.Model)) > 0
+}
+
+// toggleModelLimits flips whether per-model weekly limits count toward the
+// switch decision, and SAVES the result — unlike the session-only threshold
+// adjust (09§4.5), this writes settings.json, so `cswap auto` and later
+// sessions decide on the same axis (DESIGN A34). ON writes "all"; OFF unsets
+// the key. A configured name list ("Fable,Opus") reads as ON, so the first
+// press turns it OFF and the next one writes "all".
+//
+// The write comes first: on failure nothing in memory changes and the error is
+// logged. On success the engine is rebuilt in its current mode, because its
+// model axis is fixed at construction (05§8) and NewEngine re-pins the poll
+// planner on the new models; a.settings carries any session threshold
+// override across the rebuild, exactly as the dry↔live restart does (09§4.3).
+// No Wake follows: a fresh RunLoop ticks at once. A store-only refresh then
+// recomputes the snapshot's at-limit markers, which read the saved setting.
+func (a *autoScreen) toggleModelLimits(m *Model) tea.Cmd {
+	root := m.facade.BackupDir()
+	turnOn := !a.modelLimitsOn()
+	var next *string
+	var err error
+	if turnOn {
+		all := allModelsSentinel
+		next = &all
+		_, err = settings.SetSetting(root, modelLimitsKey, all)
+	} else {
+		// (false, nil) — the key was already absent — is success too.
+		_, err = settings.UnsetSetting(root, modelLimitsKey)
+	}
+	if err != nil {
+		msg := "could not save " + modelLimitsKey + ": " + err.Error()
+		a.appendSystem("— per-model limits unchanged: " + msg + " —")
+		return m.notify("Per-model limits unchanged: "+msg, "", "error")
+	}
+	a.settings.Model = next
+	var cmds []tea.Cmd
+	if a.engine != nil {
+		cmds = append(cmds, a.restartEngine(m, a.dryRun))
+	}
+	a.appendSystem(modelLimitsLogLine(turnOn, a.modelLimitNames(m.snapshot)))
+	cmds = append(cmds, m.requestRefresh())
+	return tea.Batch(cmds...)
+}
+
+// modelLimitsLogLine is the event-log line a successful toggle writes, naming
+// the counted models when known (DESIGN A34).
+func modelLimitsLogLine(on bool, names []string) string {
+	if !on {
+		return "— per-model limits off (saved): switching on account-wide 5h/7d only —"
+	}
+	if len(names) == 0 {
+		return "— per-model limits on (saved): switching also when any model's weekly limit reaches the threshold —"
+	}
+	return "— per-model limits on (saved): switching also when a model's weekly limit (" +
+		strings.Join(names, ", ") + ") reaches the threshold —"
+}
+
+// modelLimitNames names the per-model windows the configured axis counts: those
+// the snapshot's accounts actually report, in first-seen order; failing that,
+// an explicitly configured name list; else none (the "all" sentinel with
+// nothing polled yet), and callers fall back to generic wording.
+func (a *autoScreen) modelLimitNames(snap *reporting.AccountsSnapshot) []string {
+	models := settings.ParseModelNames(a.settings.Model)
+	if names := countedScopedNames(snap, models); len(names) > 0 {
+		return names
+	}
+	for _, name := range models {
+		if strings.EqualFold(name, allModelsSentinel) {
+			return nil
+		}
+	}
+	return models
+}
+
+// countedScopedNames lists, case-insensitively deduplicated in first-seen
+// order, the scoped window names oauth.RelevantWindows counts on the models
+// axis across every account in snap — the engine's own matcher, so a name shown
+// here is one the engine decides on. RelevantWindows lists the account-wide
+// windows first, so the scoped ones are the tail past the models-free list.
+func countedScopedNames(snap *reporting.AccountsSnapshot, models []string) []string {
+	if snap == nil || len(models) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, acc := range snap.Accounts {
+		u := oauth.NewUsage(acc.Usage.LastGood)
+		base := len(oauth.RelevantWindows(u, nil))
+		for _, w := range oauth.RelevantWindows(u, models)[base:] {
+			if key := strings.ToLower(w.Label); !seen[key] {
+				seen[key] = true
+				out = append(out, w.Label)
+			}
+		}
+	}
+	return out
+}
+
+// modelLimitsLadder is the summary line's model-limits segment, widest wording
+// first (DESIGN A34): the state is stated whenever the line fits it; the model names are the
+// detail a narrow line sheds.
+func (a *autoScreen) modelLimitsLadder(snap *reporting.AccountsSnapshot) []string {
+	if !a.modelLimitsOn() {
+		return []string{" · model limits off"}
+	}
+	short := " · model limits on"
+	if names := a.modelLimitNames(snap); len(names) > 0 {
+		return []string{short + " (" + strings.Join(names, ", ") + ")", short}
+	}
+	return []string{short}
 }
 
 // -- candidates (09§4.7) -----------------------------------------------------
@@ -1069,7 +1197,9 @@ func candidateLessSoonest(a, b candidateRank) bool {
 // footerBindings are the Auto screen's footer-visible bindings (09§4.1): l
 // ("Go live / dry-run"), t ("Threshold") and back always show; the
 // threshold_step arrows and adjust_done Enter are gated by check_action and
-// appear only while adjusting the threshold.
+// appear only while adjusting the threshold. m ("Model limits", DESIGN A34)
+// shows, and works, only while NOT adjusting: the adjusting footer must still
+// fit 80 columns with esc Back on it.
 func (a *autoScreen) footerBindings(m *Model) []footerBinding {
 	bindings := []footerBinding{
 		{"l", "Go live / dry-run"},
@@ -1081,6 +1211,8 @@ func (a *autoScreen) footerBindings(m *Model) []footerBinding {
 			footerBinding{"→", "+1%"},
 			footerBinding{"enter", "Done"},
 		)
+	} else {
+		bindings = append(bindings, footerBinding{"m", "Model limits"})
 	}
 	return append(bindings, footerBinding{"esc", "Back"})
 }
@@ -1096,13 +1228,20 @@ func (a *autoScreen) view(m *Model) string {
 	now := m.nowSeconds()
 	chrome.addText(accountsPanelText(m.snapshot, inner, false, m.thresholdPct, now))
 	chrome.addPlain("\n\n")
-	if a.dryRun || a.engine == nil {
-		chrome.add(" DRY-RUN ", segStyle{Fg: colSevWarn, Bold: true})
-	} else {
-		chrome.add(" LIVE ", segStyle{Fg: colBackground, Bold: true})
+	badge := " DRY-RUN "
+	badgeStyle := segStyle{Fg: colSevWarn, Bold: true}
+	if !a.dryRun && a.engine != nil {
+		badge, badgeStyle = " LIVE ", segStyle{Fg: colBackground, Bold: true}
 	}
+	chrome.add(badge, badgeStyle)
 	chrome.addPlain("  ")
-	chrome.addText(a.summaryText())
+	// The summary is fitted to what the badge leaves of the width, so the
+	// model-limits state it carries never wraps the line (DESIGN A34).
+	summaryWidth := inner - lipgloss.Width(badge+"  ")
+	if summaryWidth < 1 {
+		summaryWidth = 1 // <= 0 means "unbounded" to summaryText; a tiny terminal still cuts
+	}
+	chrome.addText(a.summaryText(m.snapshot, summaryWidth))
 	chrome.addPlain("\n")
 	// The ranked panel is built fresh on every render, at the CURRENT width and
 	// the CURRENT clock, rather than cached from the last poll (DESIGN A18): a
@@ -1155,8 +1294,26 @@ func (a *autoScreen) view(m *Model) string {
 	return strings.Join(append(out, tail...), "\n")
 }
 
-// summaryText builds the #auto-summary line exactly (09§4.5).
-func (a *autoScreen) summaryText() richText {
+// summaryText builds the #auto-summary line (09§4.5), plus the
+// model-limits state (DESIGN A34), which follows the threshold it applies to so
+// a cut line keeps it ahead of the poll cadence. width is the line's column
+// budget: the widest model wording that fits is used, and a line that still
+// overflows is cut with an ellipsis rather than wrapped; width <= 0 means
+// unbounded. snap supplies the counted model names (nil: none known).
+func (a *autoScreen) summaryText(snap *reporting.AccountsSnapshot, width int) richText {
+	ladder := a.modelLimitsLadder(snap)
+	var t richText
+	for _, seg := range ladder {
+		t = a.summaryWith(seg)
+		if width <= 0 || lipgloss.Width(t.plain()) <= width {
+			return t
+		}
+	}
+	return truncRich(t, width)
+}
+
+// summaryWith is the summary line with one model-limits wording.
+func (a *autoScreen) summaryWith(modelSeg string) richText {
 	var t richText
 	t.addPlain("auto-switch · ")
 	thStyle := segStyle{}
@@ -1167,6 +1324,7 @@ func (a *autoScreen) summaryText() richText {
 	if a.configuredThreshold != nil && a.settings.Threshold != *a.configuredThreshold {
 		t.addFg(" (session)", colMuted)
 	}
+	t.addPlain(modelSeg)
 	t.addPlain(fmt.Sprintf(" · poll every %.0fs", a.settings.IntervalSeconds))
 	if a.settings.Strategy != "best" {
 		t.addPlain(" · soonest-reset")

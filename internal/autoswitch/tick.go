@@ -242,6 +242,11 @@ func (e *Engine) tickInner() (TickOutcome, error) {
 
 	transientFailure := false
 	for _, num := range ordered {
+		if e.stopped() {
+			// Superseded mid-tick (DESIGN A34): no token refresh, no quarantine
+			// write, no switch.
+			return NoAction, nil
+		}
 		email := e.sw.AccountEmail(num)
 		if e.dryRun {
 			// Dry-run stops at the decision: no refresh, no quarantine writes.
@@ -409,6 +414,14 @@ func (e *Engine) perform(number, email, trigger string) (TickOutcome, error) {
 		state := e.readState()
 		if trigger == "proactive" && e.inCooldown(state) {
 			e.emit(NoSwitchEvent{Ts: e.nowISO(), Reason: "cooldown"})
+			outcome = NoAction
+			return nil
+		}
+		// A stopped engine must not switch: Stop does not interrupt a tick, and
+		// the TUI starts a replacement engine at once (a LIVE→LIVE rebuild on
+		// the model-limits toggle, DESIGN A34), whose events are the only ones
+		// it logs. Checked under the lock, after the decision's network phase.
+		if e.stopped() {
 			outcome = NoAction
 			return nil
 		}

@@ -171,6 +171,17 @@ func (e *Engine) Stop() {
 	}
 }
 
+// stopped reports whether Stop has been called. Tick consults it before acting
+// on a candidate, so an engine stopped mid-tick never switches (DESIGN A34).
+func (e *Engine) stopped() bool {
+	select {
+	case <-e.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
 // Wake cuts the current inter-tick sleep short and ticks now (05§15). A Wake
 // after Stop is a harmless no-op.
 func (e *Engine) Wake() {
